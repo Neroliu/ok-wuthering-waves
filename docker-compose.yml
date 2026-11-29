@@ -6,8 +6,11 @@
 
 services:
   ok-ww-headless:
-    build: .
-    image: ok-ww-headless:local
+    # 默认直接拉取 GitHub Actions 构建并推送到 GHCR 的镜像：
+    image: ghcr.io/neroliu/ok-wuthering-waves:${OKWW_IMAGE_TAG:-latest}
+    # 如需本地源码构建，取消下面两行注释并注释掉上面一行：
+    # build: .
+    # image: ok-ww-headless:local
     container_name: ok-ww-headless
     restart: unless-stopped
     shm_size: "1gb"

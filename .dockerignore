@@ -1,0 +1,46 @@
+# Trim Docker build context (excludes large .git history, local caches, docs, and tests).
+
+.git
+.github
+.gitignore
+.gitattributes
+.agents
+.codex
+.idea
+.vscode
+
+.venv
+venv
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.mypy_cache
+
+# Runtime data & local artifacts
+cache
+configs
+logs
+screenshots
+click_screenshots
+working
+working_images
+updates
+update
+dist
+build
+*.zip
+
+# Non-runtime files
+docs
+tests
+readme
+CHANGELOG*.md
+README.md
+CONTRIBUTING.md
+mkdocs.yml
+pyappify.yml
+run_test.py
+run_tests.ps1
+setup.py
