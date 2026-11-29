@@ -1,0 +1,245 @@
+"""Lightweight Win32 compatibility shim for running ok-script & okww on Linux/macOS.
+
+Activated ONLY when ``sys.platform != 'win32'``. Installed before importing ``ok``
+or ``src.*`` so upstream Windows-centric modules import cleanly without modifying
+any upstream source files.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import os
+import sys
+import types
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger("headless_cloud.win32_compat")
+
+_INSTALLED = False
+_LOCK_FD: int | None = None
+
+
+class _NoOpCallable:
+    """Safe callable stub returning neutral values for unused Win32 API calls."""
+
+    def __init__(self, name: str, return_value: Any = 0):
+        self._name = name
+        self._return_value = return_value
+        self.argtypes = None
+        self.restype = None
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._return_value
+
+    def __getattr__(self, item: str) -> Any:
+        if item.startswith("__") and item.endswith("__"):
+            raise AttributeError(item)
+        return _NoOpCallable(f"{self._name}.{item}")
+
+
+class _FakeWinDLL:
+    """Stub for ctypes.windll / ctypes.WinDLL on non-Windows platforms."""
+
+    def __init__(self, name: str = "windll", *args: Any, **kwargs: Any):
+        self._name = name
+
+    def __getattr__(self, item: str) -> Any:
+        if item.startswith("__") and item.endswith("__"):
+            raise AttributeError(item)
+        if self._name == "windll":
+            return _FakeWinDLL(item)
+        return _NoOpCallable(f"{self._name}.{item}", return_value=0)
+
+
+class _StubModule(types.ModuleType):
+    """Module stub returning safe defaults for Win32 constants and functions."""
+
+    def __init__(self, name: str, attrs: dict[str, Any] | None = None):
+        super().__init__(name)
+        self.__path__ = []  # allow submodule imports if accessed as package
+        if attrs:
+            for k, v in attrs.items():
+                setattr(self, k, v)
+
+    def __getattr__(self, item: str) -> Any:
+        if item.startswith("__") and item.endswith("__"):
+            raise AttributeError(item)
+        if item.isupper():
+            return 0
+        return _NoOpCallable(f"{self.__name__}.{item}", return_value=0)
+
+
+def _ensure_wintypes() -> None:
+    if hasattr(ctypes, "wintypes"):
+        return
+
+    class RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", ctypes.c_long),
+            ("top", ctypes.c_long),
+            ("right", ctypes.c_long),
+            ("bottom", ctypes.c_long),
+        ]
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    wintypes = types.ModuleType("ctypes.wintypes")
+    wintypes.RECT = RECT  # type: ignore[attr-defined]
+    wintypes.POINT = POINT  # type: ignore[attr-defined]
+    wintypes.HWND = ctypes.c_void_p  # type: ignore[attr-defined]
+    wintypes.DWORD = ctypes.c_uint32  # type: ignore[attr-defined]
+    wintypes.BOOL = ctypes.c_int  # type: ignore[attr-defined]
+    wintypes.HANDLE = ctypes.c_void_p  # type: ignore[attr-defined]
+    wintypes.LPARAM = ctypes.c_ssize_t  # type: ignore[attr-defined]
+    wintypes.WPARAM = ctypes.c_size_t  # type: ignore[attr-defined]
+    wintypes.UINT = ctypes.c_uint  # type: ignore[attr-defined]
+    wintypes.LONG = ctypes.c_long  # type: ignore[attr-defined]
+    ctypes.wintypes = wintypes  # type: ignore[attr-defined]
+    sys.modules["ctypes.wintypes"] = wintypes
+
+
+def posix_check_mutex(gui: bool = False, lock_path: str | Path | None = None) -> bool:
+    """POSIX flock replacement for ok.util.process.check_mutex on non-Windows."""
+    global _LOCK_FD
+    if _LOCK_FD is not None:
+        return True
+    try:
+        import fcntl
+    except ImportError:
+        return True
+
+    target = Path(lock_path) if lock_path else Path("cache") / "okww_headless.lock"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(target), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return False
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    _LOCK_FD = fd
+    return True
+
+
+def release_posix_mutex() -> None:
+    """Release POSIX process lock if currently held."""
+    global _LOCK_FD
+    if _LOCK_FD is None:
+        return
+    try:
+        import fcntl
+
+        fcntl.flock(_LOCK_FD, fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        os.close(_LOCK_FD)
+    except OSError:
+        pass
+    _LOCK_FD = None
+
+
+def install_win32_compat(force: bool = False) -> bool:
+    """Install lightweight Win32 compatibility stubs on non-Windows platforms.
+
+    Returns True if stubs were installed, False if skipped (e.g. running on Windows).
+    """
+    global _INSTALLED
+    if _INSTALLED:
+        return True
+    if sys.platform == "win32" and not force:
+        return False
+
+    _ensure_wintypes()
+
+    if not hasattr(ctypes, "windll"):
+        ctypes.windll = _FakeWinDLL("windll")  # type: ignore[attr-defined]
+    if not hasattr(ctypes, "WinDLL"):
+        ctypes.WinDLL = _FakeWinDLL  # type: ignore[attr-defined]
+    if not hasattr(ctypes, "WinError"):
+        ctypes.WinError = lambda code=0, descr=None: OSError(code, descr or "WinError stub")  # type: ignore[attr-defined]
+
+    stub_specs: dict[str, dict[str, Any]] = {
+        "pywintypes": {"error": OSError},
+        "win32api": {
+            "GetCursorPos": lambda: (0, 0),
+            "SetCursorPos": lambda pos: None,
+            "GetSystemMetrics": lambda idx: 1920 if idx == 0 else 1080,
+            "SetConsoleCtrlHandler": lambda *a, **kw: True,
+            "MAKELONG": lambda low, high: ((high & 0xFFFF) << 16) | (low & 0xFFFF),
+        },
+        "win32con": {
+            "WM_COMMAND": 0x0111,
+            "SWP_NOMOVE": 0x0002,
+            "SWP_NOZORDER": 0x0004,
+            "SWP_NOACTIVATE": 0x0010,
+            "CTRL_C_EVENT": 0,
+            "CTRL_CLOSE_EVENT": 2,
+            "CTRL_LOGOFF_EVENT": 5,
+            "CTRL_SHUTDOWN_EVENT": 6,
+            "SRCCOPY": 0x00CC0020,
+        },
+        "win32gui": {
+            "IsWindow": lambda hwnd: False,
+            "IsWindowVisible": lambda hwnd: False,
+            "GetForegroundWindow": lambda: 0,
+            "GetClassName": lambda hwnd: "",
+            "GetWindowText": lambda hwnd: "",
+            "GetClientRect": lambda hwnd: (0, 0, 0, 0),
+            "GetWindowRect": lambda hwnd: (0, 0, 0, 0),
+            "ClientToScreen": lambda hwnd, pt: pt,
+            "EnumWindows": lambda cb, extra: None,
+            "EnumChildWindows": lambda hwnd, cb, extra: None,
+            "GetParent": lambda hwnd: 0,
+            "GetDlgCtrlID": lambda hwnd: 0,
+            "SetWindowPos": lambda *a, **kw: True,
+        },
+        "win32process": {
+            "GetWindowThreadProcessId": lambda hwnd: (0, 0),
+        },
+        "win32ui": {},
+        "win32com": {},
+        "win32com.client": {"Dispatch": _NoOpCallable("win32com.client.Dispatch", None)},
+        "win32event": {},
+        "win32security": {},
+        "pycaw": {},
+        "pycaw.pycaw": {
+            "AudioUtilities": _NoOpCallable("AudioUtilities", None),
+            "IAudioEndpointVolume": object,
+            "ISimpleAudioVolume": object,
+        },
+        "comtypes": {"CLSCTX_ALL": 0, "CoInitialize": lambda: None, "CoUninitialize": lambda: None},
+        "pydirectinput": {},
+        "mouse": {},
+    }
+
+    # On headless Linux without X11 DISPLAY, pynput raises ImportError/Xlib errors on import.
+    if not os.environ.get("DISPLAY") and "pynput" not in sys.modules:
+        stub_specs["pynput"] = {}
+        stub_specs["pynput.keyboard"] = {
+            "Controller": _NoOpCallable("pynput.keyboard.Controller"),
+            "Key": _NoOpCallable("pynput.keyboard.Key"),
+            "KeyCode": _NoOpCallable("pynput.keyboard.KeyCode"),
+            "Listener": _NoOpCallable("pynput.keyboard.Listener"),
+        }
+        stub_specs["pynput.mouse"] = {
+            "Controller": _NoOpCallable("pynput.mouse.Controller"),
+            "Button": _NoOpCallable("pynput.mouse.Button"),
+            "Listener": _NoOpCallable("pynput.mouse.Listener"),
+        }
+
+    for mod_name, attrs in stub_specs.items():
+        if mod_name not in sys.modules:
+            sys.modules[mod_name] = _StubModule(mod_name, attrs)
+
+    _INSTALLED = True
+    logger.debug("Installed non-Windows Win32 compatibility stubs.")
+    return True
+
+
+def is_win32_compat_installed() -> bool:
+    return _INSTALLED

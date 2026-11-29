@@ -1,0 +1,59 @@
+# OK-WW Headless Cloud Gaming Compose
+#
+#   docker compose up -d --build
+#   打开浏览器访问: http://localhost:5074
+#   首次使用请在页面中通过“手机号验证码登录”完成一次登录，登录态会自动持久化保存在数据卷中。
+
+services:
+  ok-ww-headless:
+    build: .
+    image: ok-ww-headless:local
+    container_name: ok-ww-headless
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "5074:5074"
+    environment:
+      TZ: "Asia/Shanghai"
+      OKWW_HOST: "0.0.0.0"
+      OKWW_PORT: "5074"
+      # 暴露到局域网/公网前务必修改为强随机令牌；留空则关闭鉴权
+      OKWW_ACCESS_TOKEN: "change-me"
+      OKWW_HEADLESS: "true"
+      OKWW_MUTE_AUDIO: "true"
+      OKWW_ACCOUNT_TAG: "default"
+      # 可选：覆盖云游戏入口地址（默认沿用 config.py 的 https://mc.kurogames.com/cloud/#/）
+      # OKWW_CLOUD_URL: "https://mc.kurogames.com/cloud/index.html"
+
+      # 可选：每日定时执行时间 (HH:MM)
+      # OKWW_DAILY_TIME: "04:30"
+
+      # 可选：服务器维护 / 登录过期通知（支持 webhook|feishu|dingtalk|wecom|bark|pushplus|serverchan|telegram）
+      # OKWW_NOTIFY_TYPE: "feishu"
+      # OKWW_NOTIFY_WEBHOOK: "https://open.feishu.cn/open-apis/bot/v2/hook/xxxx"
+
+      # 可选：OpenAI 兼容多模态 LLM 增强识图（与 SRA 一致，可在 Web 控制台动态修改）
+      # OKWW_LLM_VISION_ENABLED: "true"
+      # OKWW_LLM_BASE_URL: "https://api.openai.com/v1"
+      # OKWW_LLM_API_KEY: "sk-xxxx"
+      # OKWW_LLM_MODEL: "gpt-4o-mini"
+      # OKWW_LLM_FALLBACK_ENABLED: "false"
+    volumes:
+      - okww-configs:/app/configs
+      - okww-browser-profile:/app/cache/playwright_headless
+      - okww-logs:/app/logs
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5074/api/health', timeout=5).status == 200 else 1)"
+      interval: 30s
+      timeout: 10s
+      start_period: 25s
+      retries: 3
+
+volumes:
+  okww-configs:
+  okww-browser-profile:
+  okww-logs:

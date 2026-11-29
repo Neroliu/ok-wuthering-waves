@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OK-WW Headless 云游戏控制台</title>
+  <style>
+    :root {
+      --bg: #0f141d;
+      --panel: #171f2d;
+      --panel-2: #1e283a;
+      --border: #2c3952;
+      --text: #e6edf7;
+      --muted: #8ea0bc;
+      --accent: #4c9aff;
+      --ok: #36c98e;
+      --warn: #f5b942;
+      --err: #f05a65;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg); color: var(--text); font-size: 14px;
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--border);
+    }
+    header h1 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 10px; }
+    .pill {
+      display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: var(--panel-2); border: 1px solid var(--border);
+    }
+    .pill.ok { color: var(--ok); border-color: var(--ok); }
+    .pill.warn { color: var(--warn); border-color: var(--warn); }
+    .pill.err { color: var(--err); border-color: var(--err); }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .layout {
+      display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(340px, 1fr); gap: 14px;
+      padding: 14px; max-width: 1700px; margin: 0 auto;
+    }
+    @media (max-width: 1080px) { .layout { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .screen-wrap {
+      position: relative; width: 100%; aspect-ratio: 16 / 9; background: #05070b;
+      border-radius: 8px; overflow: hidden; border: 1px solid var(--border); user-select: none;
+    }
+    #screenImg {
+      width: 100%; height: 100%; object-fit: contain; display: block; cursor: crosshair;
+      -webkit-user-drag: none;
+    }
+    .screen-hint {
+      position: absolute; bottom: 8px; left: 8px; background: rgba(0,0,0,0.65);
+      padding: 3px 8px; border-radius: 6px; font-size: 12px; color: var(--muted); pointer-events: none;
+    }
+    button {
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); color: #071321; border-color: var(--accent); font-weight: 600; }
+    button.danger { background: rgba(240,90,101,0.16); color: #ff8e96; border-color: var(--err); }
+    input, select, textarea {
+      background: #0d131d; color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 8px; font-size: 13px; width: 100%;
+    }
+    textarea { min-height: 70px; font-family: monospace; }
+    label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 3px; }
+    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    .tabs button.active { background: var(--accent); color: #071321; border-color: var(--accent); font-weight: 600; }
+    .tab-pane { display: none; flex-direction: column; gap: 10px; }
+    .tab-pane.active { display: flex; }
+    .banner {
+      padding: 10px; border-radius: 8px; background: rgba(240,90,101,0.15);
+      border: 1px solid var(--err); color: #ffb3b8; display: none;
+    }
+    .banner.show { display: block; }
+    .tasks-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 6px; }
+    .logs {
+      height: 210px; overflow-y: auto; background: #0a0e16; border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-all;
+    }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .toast {
+      position: fixed; right: 16px; bottom: 16px; background: var(--panel-2);
+      border: 1px solid var(--accent); padding: 10px 14px; border-radius: 8px; display: none; z-index: 99;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>
+      OK-WW Headless 云游戏控制台
+      <span id="cloudPill" class="pill">stopped</span>
+      <span id="taskPill" class="pill">空闲</span>
+    </h1>
+    <div class="row">
+      <input id="tokenInput" type="password" placeholder="Access Token (如已启用)" style="width:200px" />
+      <button onclick="saveToken()">验证/保存令牌</button>
+      <a href="/openapi.json" target="_blank" style="color:var(--accent);font-size:12px;">OpenAPI</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <!-- Left: Interactive live screen + remote controls -->
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <div class="row">
+          <button class="primary" onclick="startBrowser()">启动浏览器</button>
+          <button onclick="enterGame()">进入游戏</button>
+          <button onclick="apiPost('/api/cloudgame/reload')">刷新网页</button>
+          <button onclick="apiPost('/api/backend/restart')">重启浏览器</button>
+          <button class="danger" onclick="apiPost('/api/backend/stop')">停止关闭</button>
+        </div>
+        <div class="row">
+          <label style="margin:0;display:flex;align-items:center;gap:4px;">
+            <input id="autoRefresh" type="checkbox" checked style="width:auto" /> 自动刷新
+          </label>
+          <button onclick="refreshScreen()">立即刷新</button>
+        </div>
+      </div>
+
+      <div id="maintBanner" class="banner"></div>
+
+      <div class="screen-wrap" id="screenWrap">
+        <img id="screenImg" alt="点击“启动浏览器”查看实时画面" />
+        <div class="screen-hint" id="screenHint">支持点击、按住拖拽（滑块验证）、滚轮 | 1920×1080 坐标自动映射</div>
+      </div>
+
+      <div class="row">
+        <input id="remoteText" placeholder="输入要发送到云游戏页面的文本..." style="flex:1;min-width:180px" />
+        <button onclick="sendText()">发送文本</button>
+        <button onclick="sendKey('Enter')">Enter</button>
+        <button onclick="sendKey('Escape')">Esc</button>
+        <button onclick="sendKey('Backspace')">Backspace</button>
+        <button onclick="sendKey('Space')">Space</button>
+        <button onclick="sendKey('Tab')">Tab</button>
+      </div>
+
+      <div>
+        <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+          <span style="font-size:12px;color:var(--muted);">实时日志 (SSE)</span>
+          <button onclick="document.getElementById('logBox').textContent=''" style="padding:2px 8px;font-size:12px;">清空</button>
+        </div>
+        <div id="logBox" class="logs"></div>
+      </div>
+    </div>
+
+    <!-- Right: Login / Tasks / LLM Vision / Notify & Schedule -->
+    <div class="card">
+      <div class="tabs">
+        <button class="active" onclick="switchTab('tabMain', this)">登录 & 任务</button>
+        <button onclick="switchTab('tabVision', this)">LLM 增强识图</button>
+        <button onclick="switchTab('tabConfig', this)">维护 / 通知 / 定时</button>
+      </div>
+
+      <!-- Tab 1: SMS Login & Tasks -->
+      <div id="tabMain" class="tab-pane active">
+        <div style="font-weight:600;">手机号验证码登录（登录态自动持久化）</div>
+        <div class="grid2">
+          <div>
+            <label>账号标签 (Profile 隔离)</label>
+            <input id="accountTag" value="default" />
+          </div>
+          <div>
+            <label>手机号</label>
+            <input id="phoneInput" placeholder="输入手机号" />
+          </div>
+        </div>
+        <div class="row">
+          <button class="primary" onclick="sendSms()">1. 填入手机号并获取验证码</button>
+        </div>
+        <div class="row">
+          <input id="smsCodeInput" placeholder="输入收到的短信验证码" style="flex:1" />
+          <button class="primary" onclick="verifySms()">2. 填入并登录</button>
+        </div>
+        <div style="font-size:12px;color:var(--muted);">
+          提示：若点击获取验证码后弹出图形/滑块人机验证，直接在左侧实时画面上用鼠标手动拖动或点选即可完成。
+        </div>
+
+        <hr style="border:0;border-top:1px solid var(--border);width:100%;" />
+
+        <div class="row" style="justify-content:space-between;">
+          <span style="font-weight:600;">OK-WW 任务控制</span>
+          <button class="danger" onclick="apiPost('/api/task/stop')">停止当前任务</button>
+        </div>
+        <div id="tasksGrid" class="tasks-grid"></div>
+      </div>
+
+      <!-- Tab 2: LLM Vision -->
+      <div id="tabVision" class="tab-pane">
+        <div class="row">
+          <label style="margin:0;display:flex;align-items:center;gap:6px;color:var(--text);">
+            <input id="llmEnabled" type="checkbox" style="width:auto" /> 启用多模态 LLM 增强识图
+          </label>
+          <label style="margin:0;display:flex;align-items:center;gap:6px;color:var(--text);">
+            <input id="llmFallback" type="checkbox" style="width:auto" /> 任务模板超时自动兜底
+          </label>
+        </div>
+        <div>
+          <label>Base URL (OpenAI 兼容接口前缀或完整 /chat/completions)</label>
+          <input id="llmBaseUrl" placeholder="https://api.openai.com/v1" />
+        </div>
+        <div class="grid2">
+          <div>
+            <label>API Key (保存后自动加密并脱敏)</label>
+            <input id="llmApiKey" type="password" placeholder="sk-..." />
+          </div>
+          <div>
+            <label>模型名称 (Model)</label>
+            <input id="llmModel" placeholder="gpt-4o-mini / qwen-vl-max" />
+          </div>
+        </div>
+        <div class="grid2">
+          <div>
+            <label>最低置信度 (0~1)</label>
+            <input id="llmMinConf" type="number" step="0.05" value="0.7" />
+          </div>
+          <div>
+            <label>单任务最多调用次数</label>
+            <input id="llmMaxCalls" type="number" value="15" />
+          </div>
+        </div>
+        <div class="row">
+          <button class="primary" onclick="saveLlmSettings()">保存 LLM 配置</button>
+          <button onclick="testLlm()">测试模型连通性</button>
+        </div>
+
+        <hr style="border:0;border-top:1px solid var(--border);width:100%;" />
+        <div>
+          <label>在线测试：自然语言语义定位 / 画面分析</label>
+          <input id="visionPrompt" placeholder="例如：找到画面中的开始游戏按钮 / 判断当前是否在维护" />
+        </div>
+        <div class="row">
+          <button onclick="runVisionLocate()">语义定位 (locate)</button>
+          <button onclick="runVisionAnalyze()">画面分析 (analyze)</button>
+        </div>
+        <pre id="visionOut" style="background:#0a0e16;padding:8px;border-radius:6px;font-size:12px;margin:0;max-height:140px;overflow:auto;"></pre>
+      </div>
+
+      <!-- Tab 3: Maintenance, Notify & Scheduler -->
+      <div id="tabConfig" class="tab-pane">
+        <div style="font-weight:600;">服务器维护自动退出 & 通知</div>
+        <div class="row">
+          <label style="margin:0;display:flex;align-items:center;gap:6px;color:var(--text);">
+            <input id="maintEnabled" type="checkbox" style="width:auto" /> 启用维护检测
+          </label>
+          <label style="margin:0;display:flex;align-items:center;gap:6px;color:var(--text);">
+            <input id="maintAutoExit" type="checkbox" style="width:auto" /> 命中维护自动退出浏览器
+          </label>
+        </div>
+        <div class="grid2">
+          <div>
+            <label>通知渠道类型</label>
+            <select id="notifyType">
+              <option value="webhook">通用 JSON Webhook</option>
+              <option value="feishu">飞书机器人</option>
+              <option value="dingtalk">钉钉机器人</option>
+              <option value="wecom">企业微信</option>
+              <option value="bark">Bark</option>
+              <option value="pushplus">PushPlus</option>
+              <option value="serverchan">Server酱</option>
+              <option value="telegram">Telegram</option>
+            </select>
+          </div>
+          <div>
+            <label>通知冷却时间 (秒)</label>
+            <input id="notifyCooldown" type="number" value="300" />
+          </div>
+        </div>
+        <div>
+          <label>Webhook URL</label>
+          <input id="notifyUrl" placeholder="https://..." />
+        </div>
+        <div class="row">
+          <button class="primary" onclick="saveNotifySettings()">保存维护与通知设置</button>
+          <button onclick="apiPost('/api/notify/test')">发送测试通知</button>
+        </div>
+
+        <hr style="border:0;border-top:1px solid var(--border);width:100%;" />
+        <div style="font-weight:600;">每日自动定时执行</div>
+        <div class="grid2">
+          <div>
+            <label style="display:flex;align-items:center;gap:6px;color:var(--text);margin-top:18px;">
+              <input id="schedEnabled" type="checkbox" style="width:auto" /> 启用每日定时
+            </label>
+          </div>
+          <div>
+            <label>每日执行时间 (HH:MM)</label>
+            <input id="schedTime" value="04:30" />
+          </div>
+        </div>
+        <div>
+          <label>定时任务列表 (英文逗号分隔)</label>
+          <input id="schedTasks" value="DailyTask" />
+        </div>
+        <button class="primary" onclick="saveSchedulerSettings()">保存定时调度</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const SCREEN_W = 1920, SCREEN_H = 1080;
+    let token = localStorage.getItem('okww_token') || '';
+    document.getElementById('tokenInput').value = token;
+    let fastRefreshUntil = 0;
+    let dragStart = null;
+    let sseSource = null;
+    let lastCloudConnected = false;
+
+    function currentAccountTag() {
+      return document.getElementById('accountTag').value.trim() || 'default';
+    }
+    function startBrowser() {
+      return apiPost('/api/cloudgame/start', { account_tag: currentAccountTag() });
+    }
+    function enterGame() {
+      return apiPost('/api/cloudgame/enter', { account_tag: currentAccountTag() });
+    }
+
+    function toast(msg, isErr = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.borderColor = isErr ? 'var(--err)' : 'var(--accent)';
+      el.style.display = 'block';
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.style.display = 'none', 3200);
+    }
+
+    function authHeaders() {
+      const h = { 'Content-Type': 'application/json' };
+      if (token) h['Authorization'] = 'Bearer ' + token;
+      return h;
+    }
+
+    function withTokenQuery(url) {
+      if (!token) return url;
+      return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+    }
+
+    async function apiFetch(path, opts = {}) {
+      const res = await fetch(path, { ...opts, headers: { ...authHeaders(), ...(opts.headers || {}) } });
+      const data = await res.json().catch(() => ({ success: false, message: 'HTTP ' + res.status }));
+      if (!res.ok || !data.success) {
+        toast(data.message || ('请求失败: HTTP ' + res.status), true);
+      }
+      return data;
+    }
+
+    async function apiPost(path, body = {}) {
+      const data = await apiFetch(path, { method: 'POST', body: JSON.stringify(body) });
+      if (data.success) toast(data.message || '操作成功');
+      fastRefreshUntil = Date.now() + 5000;
+      refreshStatus();
+      refreshScreen();
+      return data;
+    }
+
+    async function saveToken() {
+      token = document.getElementById('tokenInput').value.trim();
+      localStorage.setItem('okww_token', token);
+      const res = await apiFetch('/api/auth', { method: 'POST', body: JSON.stringify({ token }) });
+      if (res.success) {
+        toast('令牌验证成功');
+        initAll();
+      }
+    }
+
+    function switchTab(id, btn) {
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.tabs button').forEach(b => b.classList.remove('active'));
+      document.getElementById(id).classList.add('active');
+      btn.classList.add('active');
+    }
+
+    function mapCoords(ev) {
+      const img = document.getElementById('screenImg');
+      const rect = img.getBoundingClientRect();
+      const rx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      const ry = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      return { x: Math.round(rx * SCREEN_W), y: Math.round(ry * SCREEN_H) };
+    }
+
+    const screenImg = document.getElementById('screenImg');
+    screenImg.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0 && ev.button !== 2) return;
+      dragStart = { ...mapCoords(ev), button: ev.button === 2 ? 'right' : 'left' };
+      fastRefreshUntil = Date.now() + 6000;
+    });
+    screenImg.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    window.addEventListener('pointerup', async (ev) => {
+      if (!dragStart) return;
+      const end = mapCoords(ev);
+      const start = dragStart;
+      dragStart = null;
+      const dist = Math.hypot(end.x - start.x, end.y - start.y);
+      fastRefreshUntil = Date.now() + 4000;
+      if (dist >= 12) {
+        await apiFetch('/api/operator/call', {
+          method: 'POST',
+          body: JSON.stringify({ method: 'drag', params: { x1: start.x, y1: start.y, x2: end.x, y2: end.y, duration_ms: 350, button: start.button } })
+        });
+      } else {
+        await apiFetch('/api/operator/call', {
+          method: 'POST',
+          body: JSON.stringify({ method: 'click', params: { x: end.x, y: end.y, button: start.button } })
+        });
+      }
+      setTimeout(refreshScreen, 250);
+    });
+    screenImg.addEventListener('wheel', async (ev) => {
+      ev.preventDefault();
+      const pt = mapCoords(ev);
+      await apiFetch('/api/operator/call', {
+        method: 'POST',
+        body: JSON.stringify({ method: 'wheel', params: { x: pt.x, y: pt.y, delta_y: ev.deltaY } })
+      });
+      fastRefreshUntil = Date.now() + 3000;
+    }, { passive: false });
+
+    function refreshScreen() {
+      const url = withTokenQuery('/api/backend/screenshot?quality=70&width=1280&_t=' + Date.now());
+      screenImg.src = url;
+    }
+
+    async function sendText() {
+      const el = document.getElementById('remoteText');
+      if (!el.value) return;
+      await apiPost('/api/operator/call', { method: 'type_text', params: { text: el.value } });
+      el.value = '';
+    }
+
+    async function sendKey(key) {
+      await apiPost('/api/operator/call', { method: 'press_key', params: { key } });
+    }
+
+    async function sendSms() {
+      const phone = document.getElementById('phoneInput').value.trim();
+      await apiPost('/api/cloudgame/sms/send', { phone });
+    }
+
+    async function verifySms() {
+      const code = document.getElementById('smsCodeInput').value.trim();
+      const account_tag = document.getElementById('accountTag').value.trim() || 'default';
+      await apiPost('/api/cloudgame/sms/verify', { code, account_tag });
+    }
+
+    async function loadTasks() {
+      const res = await apiFetch('/api/tasks');
+      if (!res.success) return;
+      const grid = document.getElementById('tasksGrid');
+      grid.innerHTML = '';
+      for (const t of (res.data || []).filter(x => x.kind === 'onetime')) {
+        const b = document.createElement('button');
+        b.textContent = t.class_name;
+        b.title = t.name;
+        b.onclick = () => apiPost('/api/task/single', {
+          task: t.class_name,
+          account_tag: document.getElementById('accountTag').value.trim() || 'default'
+        });
+        grid.appendChild(b);
+      }
+    }
+
+    async function loadSettings() {
+      const res = await apiFetch('/api/settings');
+      if (!res.success) return;
+      const s = res.data;
+      document.getElementById('accountTag').value = s.cloud.account_tag || 'default';
+      document.getElementById('llmEnabled').checked = !!s.llm_vision.enabled;
+      document.getElementById('llmFallback').checked = !!s.llm_vision.fallback_enabled;
+      document.getElementById('llmBaseUrl').value = s.llm_vision.base_url || '';
+      document.getElementById('llmApiKey').value = s.llm_vision.api_key || '';
+      document.getElementById('llmModel').value = s.llm_vision.model || '';
+      document.getElementById('llmMinConf').value = s.llm_vision.min_confidence ?? 0.7;
+      document.getElementById('llmMaxCalls').value = s.llm_vision.max_calls_per_task ?? 15;
+      document.getElementById('maintEnabled').checked = !!s.maintenance.enabled;
+      document.getElementById('maintAutoExit').checked = !!s.maintenance.auto_exit;
+      document.getElementById('notifyType').value = s.notify.type || 'webhook';
+      document.getElementById('notifyCooldown').value = s.notify.cooldown_seconds ?? 300;
+      document.getElementById('notifyUrl').value = s.notify.webhook_url || '';
+      document.getElementById('schedEnabled').checked = !!s.scheduler.enabled;
+      document.getElementById('schedTime').value = s.scheduler.daily_time || '04:30';
+      document.getElementById('schedTasks').value = (s.scheduler.tasks || ['DailyTask']).join(',');
+    }
+
+    async function saveLlmSettings() {
+      const res = await apiFetch('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          llm_vision: {
+            enabled: document.getElementById('llmEnabled').checked,
+            fallback_enabled: document.getElementById('llmFallback').checked,
+            base_url: document.getElementById('llmBaseUrl').value.trim(),
+            api_key: document.getElementById('llmApiKey').value.trim(),
+            model: document.getElementById('llmModel').value.trim(),
+            min_confidence: parseFloat(document.getElementById('llmMinConf').value || '0.7'),
+            max_calls_per_task: parseInt(document.getElementById('llmMaxCalls').value || '15', 10),
+          }
+        })
+      });
+      if (res.success) toast('LLM 视觉配置已保存');
+    }
+
+    async function testLlm() {
+      const out = document.getElementById('visionOut');
+      out.textContent = '正在测试连通性...';
+      const res = await apiFetch('/api/vision/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          base_url: document.getElementById('llmBaseUrl').value.trim(),
+          api_key: document.getElementById('llmApiKey').value.trim(),
+          model: document.getElementById('llmModel').value.trim(),
+        })
+      });
+      out.textContent = JSON.stringify(res, null, 2);
+      if (res.success) toast('模型连通性测试通过');
+    }
+
+    async function runVisionLocate() {
+      const prompt = document.getElementById('visionPrompt').value.trim();
+      const out = document.getElementById('visionOut');
+      out.textContent = '正在调用多模态模型定位...';
+      const res = await apiFetch('/api/vision/locate', { method: 'POST', body: JSON.stringify({ prompt }) });
+      out.textContent = JSON.stringify(res, null, 2);
+    }
+
+    async function runVisionAnalyze() {
+      const question = document.getElementById('visionPrompt').value.trim();
+      const out = document.getElementById('visionOut');
+      out.textContent = '正在分析当前画面...';
+      const res = await apiFetch('/api/vision/analyze', { method: 'POST', body: JSON.stringify({ question }) });
+      out.textContent = JSON.stringify(res, null, 2);
+    }
+
+    async function saveNotifySettings() {
+      const res = await apiFetch('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          maintenance: {
+            enabled: document.getElementById('maintEnabled').checked,
+            auto_exit: document.getElementById('maintAutoExit').checked,
+          },
+          notify: {
+            enabled: true,
+            type: document.getElementById('notifyType').value,
+            webhook_url: document.getElementById('notifyUrl').value.trim(),
+            cooldown_seconds: parseInt(document.getElementById('notifyCooldown').value || '300', 10),
+          }
+        })
+      });
+      if (res.success) toast('维护与通知配置已保存');
+    }
+
+    async function saveSchedulerSettings() {
+      const tasks = document.getElementById('schedTasks').value.split(',').map(s => s.trim()).filter(Boolean);
+      const res = await apiFetch('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          scheduler: {
+            enabled: document.getElementById('schedEnabled').checked,
+            daily_time: document.getElementById('schedTime').value.trim(),
+            tasks: tasks.length ? tasks : ['DailyTask'],
+          }
+        })
+      });
+      if (res.success) toast('每日定时调度已保存');
+    }
+
+    async function refreshStatus() {
+      const res = await fetch('/api/app/system-info', { headers: authHeaders() }).then(r => r.json()).catch(() => null);
+      if (!res || !res.success) return;
+      const cloud = res.data.cloud || {};
+      lastCloudConnected = !!cloud.connected;
+      const task = res.data.task || {};
+      const cp = document.getElementById('cloudPill');
+      cp.textContent = cloud.state + (cloud.frame_source && cloud.frame_source !== 'none' ? ' · ' + cloud.frame_source : '');
+      cp.className = 'pill ' + (cloud.state === 'in_game' ? 'ok' : cloud.state === 'maintenance' ? 'err' : cloud.connected ? 'warn' : '');
+      const tp = document.getElementById('taskPill');
+      tp.textContent = task.running ? ('运行中: ' + (task.current_task || '启动中')) : ('状态: ' + (task.last_result || '空闲'));
+      tp.className = 'pill ' + (task.running ? 'ok' : task.last_result === 'maintenance' ? 'err' : '');
+      const banner = document.getElementById('maintBanner');
+      if (cloud.state === 'maintenance' && cloud.maintenance) {
+        banner.textContent = '⚠ 检测到服务器维护，已自动停止并退出：' + (cloud.maintenance.detail || '') + ' (' + (cloud.maintenance.detected_at || '') + ')';
+        banner.classList.add('show');
+      } else {
+        banner.classList.remove('show');
+      }
+    }
+
+    function connectLogs() {
+      if (sseSource) sseSource.close();
+      try {
+        sseSource = new EventSource(withTokenQuery('/api/backend/logs/stream'));
+        const box = document.getElementById('logBox');
+        sseSource.onmessage = (ev) => {
+          try {
+            const entry = JSON.parse(ev.data);
+            box.textContent += (entry.message || ev.data) + '\n';
+            box.scrollTop = box.scrollHeight;
+          } catch {}
+        };
+      } catch {}
+    }
+
+    function initAll() {
+      loadTasks();
+      loadSettings();
+      refreshStatus();
+      connectLogs();
+    }
+
+    setInterval(() => {
+      refreshStatus();
+      if (lastCloudConnected && document.getElementById('autoRefresh').checked) {
+        if (Date.now() < fastRefreshUntil || Math.random() < 0.35) refreshScreen();
+      }
+    }, 500);
+
+    initAll();
+  </script>
+</body>
+</html>

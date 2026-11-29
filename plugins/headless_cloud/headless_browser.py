@@ -1,0 +1,829 @@
+"""Headless Playwright browser capture & remote interaction engine for OK-WW.
+
+Zero Win32 / WGC dependencies: works identically on Windows (10/11) and Linux/Docker.
+Combines:
+- ok-script's high-FPS WebRTC frame tap (with Playwright PNG fallback)
+- StarRailAssistant's headless stability features (CDP viewport override, stale process &
+  profile lock cleanup + retry, CDP compositor JPEG preview, language/sandbox args)
+- Full thread-safe remote pointer/drag/keyboard methods for Web console & HTTP Operator API
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import os
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+logger = logging.getLogger("headless_cloud.browser")
+
+TAP_CHECK_INTERVAL = 1.0
+SCREENSHOT_TIMEOUT_MS = 5000
+FRAME_SOURCE_TIMEOUT = 12.0
+TAP_RETRY_AFTER_FAILURE = 30.0
+
+PROFILE_LOCK_FILES = (
+    "DevToolsActivePort",
+    "lockfile",
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+)
+
+STALE_BROWSER_NAMES = {
+    "chrome",
+    "chrome.exe",
+    "chromium",
+    "chromium-browser",
+    "msedge",
+    "msedge.exe",
+    "headless_shell",
+    "chrome-headless-shell",
+}
+
+FAKE_POINTER_LOCK_JS = """() => {
+  if (window.__okFakePointerLock === undefined) {
+    window.__okFakePointerLock = null;
+    Object.defineProperty(Document.prototype, 'pointerLockElement', {
+      configurable: true,
+      get() { return window.__okFakePointerLock; }
+    });
+    window.__okRequestPointerLock = function () {
+      if (window.__okFakePointerLock !== this) {
+        window.__okFakePointerLock = this;
+        document.dispatchEvent(new Event('pointerlockchange'));
+      }
+      return Promise.resolve();
+    };
+    Element.prototype.requestPointerLock = window.__okRequestPointerLock;
+    Document.prototype.exitPointerLock = function () {
+      if (window.__okFakePointerLock) {
+        window.__okFakePointerLock = null;
+        document.dispatchEvent(new Event('pointerlockchange'));
+      }
+    };
+  }
+  for (const el of document.querySelectorAll('video, canvas')) {
+    if (Object.prototype.hasOwnProperty.call(el, 'requestPointerLock')) {
+      el.requestPointerLock = window.__okRequestPointerLock;
+    }
+  }
+  return true;
+}"""
+
+BLOCK_POINTER_LOCK_JS = """() => {
+  const blocked = function () {
+    return Promise.reject(new DOMException(
+      'Pointer Lock is disabled in headless mode.',
+      'NotAllowedError'
+    ));
+  };
+  Object.defineProperty(Element.prototype, 'requestPointerLock', {
+    configurable: true,
+    writable: true,
+    value: blocked,
+  });
+  if (document.pointerLockElement && document.exitPointerLock) {
+    document.exitPointerLock();
+  }
+  return true;
+}"""
+
+try:
+    from ok.device.capture_methods.base import BaseCaptureMethod as _OkBaseCaptureMethod
+    from ok.task.exceptions import CaptureBusyException, CaptureException
+except ImportError:
+
+    class CaptureException(RuntimeError):
+        pass
+
+    class CaptureBusyException(RuntimeError):
+        pass
+
+    class _OkBaseCaptureMethod:  # type: ignore[no-redef]
+        name = "None"
+        description = ""
+
+        def __init__(self):
+            self._size = (0, 0)
+            self.exit_event = None
+
+        @property
+        def width(self):
+            return self._size[0]
+
+        @property
+        def height(self):
+            return self._size[1]
+
+        def close(self):
+            pass
+
+        def connected(self):
+            return False
+
+
+def sanitize_account_tag(account_tag: str) -> str:
+    safe = re.sub(r'[\\/:*?"<>|\s]+', "_", (account_tag or "").strip())
+    return safe or "default"
+
+
+def resolve_profile_dir(profile_root: str | Path, account_tag: str) -> Path:
+    return Path(profile_root) / sanitize_account_tag(account_tag)
+
+
+def build_chromium_launch_args(
+    width: int,
+    height: int,
+    *,
+    headless: bool = True,
+    mute_audio: bool = True,
+    extra_args: list[str] | None = None,
+    platform_name: str | None = None,
+) -> list[str]:
+    """Assemble Chromium CLI flags suitable for both Windows headless and Linux/Docker."""
+    plat = platform_name or sys.platform
+    args = [
+        f"--window-size={width},{height}",
+        "--force-device-scale-factor=1",
+        "--high-dpi-support=1",
+        "--lang=zh-CN",
+        "--accept-lang=zh-CN,zh",
+        "--disable-infobars",
+        "--disable-blink-features=AutomationControlled",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-features=CalculateNativeWinOcclusion",
+        "--autoplay-policy=no-user-gesture-required",
+    ]
+    if mute_audio:
+        args.append("--mute-audio")
+    if plat != "win32":
+        args.extend([
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu-sandbox",
+        ])
+    elif headless:
+        args.append("--disable-gpu-sandbox")
+
+    for arg in extra_args or []:
+        if arg and arg not in args:
+            args.append(arg)
+    return args
+
+
+def clean_profile_locks(profile_dir: Path) -> list[Path]:
+    """Remove Chromium singleton lock files left behind after abrupt crashes."""
+    removed: list[Path] = []
+    if not profile_dir.exists():
+        return removed
+    for name in PROFILE_LOCK_FILES:
+        target = profile_dir / name
+        if target.exists() or target.is_symlink():
+            try:
+                target.unlink(missing_ok=True)
+                removed.append(target)
+            except OSError as e:
+                logger.debug("Failed to remove profile lock %s: %s", target, e)
+    return removed
+
+
+def kill_stale_browser_processes(profile_dir: Path) -> list[int]:
+    """Terminate lingering browser processes still holding ``profile_dir``."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+
+    target_str = str(profile_dir.resolve())
+    killed: list[int] = []
+    procs = []
+    for proc in psutil.process_iter(["name", "cmdline"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if name not in STALE_BROWSER_NAMES:
+                continue
+            cmdline = " ".join(proc.info.get("cmdline") or [])
+            if target_str in cmdline or str(profile_dir) in cmdline:
+                proc.kill()
+                killed.append(proc.pid)
+                procs.append(proc)
+        except Exception:
+            continue
+    if procs:
+        try:
+            psutil.wait_procs(procs, timeout=5)
+        except Exception:
+            pass
+        logger.info("Cleaned %d stale browser process(es) for profile %s", len(killed), profile_dir)
+    return killed
+
+
+class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
+    """Cross-platform Playwright headless capture method compatible with OK-WW."""
+
+    name = "Headless Browser Capture"
+    description = "Cross-platform Playwright headless browser capture (WebRTC + CDP)"
+
+    def __init__(self, config: dict[str, Any], exit_event: Any, global_config: Any = None):
+        super().__init__()
+        self.config = dict(config or {})
+        self.exit_event = exit_event
+        self.global_config = global_config
+
+        res = self.config.get("resolution", (1920, 1080))
+        self._size = (int(res[0]), int(res[1]))
+        self.headless = bool(self.config.get("headless", True))
+        self.mute_audio = bool(self.config.get("mute_audio", True))
+        self.capture_mode = self.config.get("capture", "webrtc")
+        self.account_tag = sanitize_account_tag(self.config.get("account_tag", "default"))
+        self.profile_dir = resolve_profile_dir(
+            self.config.get("profile_root", "cache/playwright_headless"),
+            self.account_tag,
+        )
+
+        self.playwright = None
+        self.browser = None
+        self.page = None
+        self._cdp = None
+        self._webrtc = None
+        self._tap_offset = (0.0, 0.0)
+        self._next_tap_check = 0.0
+        self._frame_source: str | None = None
+        self._frame_lock = threading.Lock()
+        self._loopback_origins: set[str] = set()
+        self._last_http_error: tuple[int, str, float] | None = None
+
+        # Win32-compat attributes expected by some ok-script helpers
+        self.hwnd = 0
+        self.x_offset = 0
+        self.y_offset = 0
+        self.exe_full_path = self.config.get("executable_path") or ""
+
+        self.loop = asyncio.new_event_loop()
+        self.loop_thread = threading.Thread(
+            target=self._start_loop, daemon=True, name="HeadlessPlaywrightLoop"
+        )
+        self.loop_thread.start()
+        logger.info(
+            "HeadlessBrowserCaptureMethod init size=%s headless=%s mode=%s profile=%s",
+            self._size,
+            self.headless,
+            self.capture_mode,
+            self.profile_dir,
+        )
+
+    def _start_loop(self) -> None:
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def run_in_loop(self, coro: Any, timeout: float | None = None) -> Any:
+        if not self.loop.is_running():
+            coro.close()
+            return None
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        return future.result(timeout=timeout)
+
+    def _run_quietly(self, coro: Any, timeout: float = FRAME_SOURCE_TIMEOUT) -> Any:
+        if not self.loop.is_running():
+            coro.close()
+            return None
+        try:
+            return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout=timeout)
+        except Exception as e:
+            logger.debug("Playwright background call failed: %s", e)
+            return None
+
+    def get_abs_cords(self, x: int, y: int) -> tuple[int, int]:
+        return int(x), int(y)
+
+    def clickable(self) -> bool:
+        return self.connected()
+
+    def connected(self) -> bool:
+        return self.page is not None and not self.page.is_closed()
+
+    @property
+    def frame_source(self) -> str:
+        return self._frame_source or "none"
+
+    @property
+    def last_http_error(self) -> tuple[int, str, float] | None:
+        return self._last_http_error
+
+    def start_browser(self) -> None:
+        if self.connected():
+            return
+        self.run_in_loop(self._start_browser_async())
+
+    async def _start_browser_async(self) -> None:
+        try:
+            await self._launch_with_recovery_async()
+        except Exception:
+            await self._close_async()
+            raise
+
+    async def _launch_with_recovery_async(self) -> None:
+        try:
+            await self._launch_browser_async()
+        except Exception as first_err:
+            logger.warning(
+                "Initial browser launch failed (%s); cleaning stale processes/locks and retrying once...",
+                first_err,
+            )
+            await self._close_async()
+            kill_stale_browser_processes(self.profile_dir)
+            clean_profile_locks(self.profile_dir)
+            await self._launch_browser_async()
+
+    async def _launch_browser_async(self) -> None:
+        from playwright.async_api import async_playwright
+
+        self.playwright = await async_playwright().start()
+        self._loopback_origins = set()
+        self._last_http_error = None
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+
+        width, height = self._size
+        args = build_chromium_launch_args(
+            width,
+            height,
+            headless=self.headless,
+            mute_audio=self.mute_audio,
+            extra_args=list(self.config.get("args") or []),
+        )
+
+        common_kwargs: dict[str, Any] = {
+            "user_data_dir": str(self.profile_dir),
+            "headless": self.headless,
+            "args": args,
+            "viewport": {"width": width, "height": height},
+            "device_scale_factor": 1,
+            "locale": "zh-CN",
+            "ignore_https_errors": False,
+        }
+
+        executable_path = (self.config.get("executable_path") or "").strip()
+        if not executable_path and sys.platform != "win32":
+            for candidate in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
+                if os.path.isfile(candidate):
+                    executable_path = candidate
+                    break
+
+        launch_errors: list[str] = []
+        if executable_path:
+            try:
+                logger.info("Launching Chromium via executable_path=%s", executable_path)
+                self.browser = await self.playwright.chromium.launch_persistent_context(
+                    executable_path=executable_path, **common_kwargs
+                )
+            except Exception as e:
+                launch_errors.append(f"executable_path({executable_path}): {e}")
+        else:
+            channels = list(self.config.get("channels") or ["msedge", "chrome", "chromium"])
+            for channel in channels:
+                try:
+                    logger.info("Attempting Playwright persistent context channel=%s", channel)
+                    self.browser = await self.playwright.chromium.launch_persistent_context(
+                        channel=channel, **common_kwargs
+                    )
+                    logger.info("Launched browser with channel=%s", channel)
+                    break
+                except Exception as e:
+                    launch_errors.append(f"channel({channel}): {e}")
+                    logger.warning("Failed to launch channel %s: %s", channel, e)
+            if self.browser is None:
+                try:
+                    logger.info("Falling back to bundled Playwright Chromium")
+                    self.browser = await self.playwright.chromium.launch_persistent_context(**common_kwargs)
+                except Exception as e:
+                    launch_errors.append(f"bundled: {e}")
+
+        if self.browser is None:
+            raise CaptureException("Failed to launch Chromium browser: " + "; ".join(launch_errors))
+
+        # Inject pointer-lock policy
+        pointer_lock_mode = self.config.get("fake_pointer_lock", True)
+        if pointer_lock_mode is True:
+            await self.browser.add_init_script(script=f"({FAKE_POINTER_LOCK_JS})()")
+        elif pointer_lock_mode == "block":
+            await self.browser.add_init_script(script=f"({BLOCK_POINTER_LOCK_JS})()")
+
+        # Inject WebRTC PeerConnection registry before navigating
+        if self.capture_mode == "webrtc":
+            try:
+                from ok.device.capture_methods.browser_webrtc import PEER_CONNECTION_REGISTRY_JS
+
+                await self.browser.add_init_script(script=f"({PEER_CONNECTION_REGISTRY_JS})()")
+            except ImportError:
+                logger.warning("ok.device.capture_methods.browser_webrtc unavailable; using screenshot capture.")
+                self.capture_mode = "screenshot"
+
+        await asyncio.sleep(0.1)
+        url = self.config.get("url") or "https://mc.kurogames.com/cloud/#/"
+
+        # Select or create primary page
+        self.page = self.browser.pages[0] if self.browser.pages else await self.browser.new_page()
+        for extra_page in list(self.browser.pages):
+            if extra_page is not self.page:
+                try:
+                    await extra_page.close()
+                except Exception:
+                    pass
+
+        # Track 5xx HTTP responses on the cloud origin for maintenance detection
+        origin_host = urlsplit(url).netloc
+
+        def _on_response(resp: Any) -> None:
+            try:
+                if resp.status >= 502 and urlsplit(resp.url).netloc == origin_host:
+                    self._last_http_error = (resp.status, resp.url, time.monotonic())
+            except Exception:
+                pass
+
+        self.page.on("response", _on_response)
+
+        # Open CDP session & enforce exact viewport metrics (important in headless Chromium)
+        try:
+            self._cdp = await self.browser.new_cdp_session(self.page)
+            await self._cdp.send(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
+            )
+        except Exception as e:
+            logger.debug("CDP Emulation.setDeviceMetricsOverride skipped: %s", e)
+
+        await self.page.set_viewport_size({"width": width, "height": height})
+
+        nav_timeout = int(self.config.get("navigation_timeout", 60)) * 1000
+        if self.page.url.rstrip("/") != url.rstrip("/"):
+            await self.page.goto(url, timeout=nav_timeout, wait_until="domcontentloaded")
+
+        if pointer_lock_mode is True:
+            try:
+                await self.page.evaluate(FAKE_POINTER_LOCK_JS)
+            except Exception:
+                pass
+        if self.capture_mode == "webrtc":
+            try:
+                from ok.device.capture_methods.browser_webrtc import PEER_CONNECTION_REGISTRY_JS
+
+                await self.page.evaluate(PEER_CONNECTION_REGISTRY_JS)
+            except Exception:
+                pass
+
+        logger.info("Headless browser ready at %s (%dx%d)", self.page.url, width, height)
+
+    async def _close_async(self) -> None:
+        if self._cdp is not None:
+            try:
+                await self._cdp.detach()
+            except Exception:
+                pass
+            self._cdp = None
+        if self.page is not None:
+            try:
+                await self.page.close()
+            except Exception:
+                pass
+            self.page = None
+        if self.browser is not None:
+            try:
+                await self.browser.close()
+            except Exception:
+                pass
+            self.browser = None
+        if self.playwright is not None:
+            try:
+                await self.playwright.stop()
+            except Exception:
+                pass
+            self.playwright = None
+
+    def close(self) -> None:
+        logger.info("Closing HeadlessBrowserCaptureMethod")
+        if self._webrtc is not None:
+            try:
+                self._webrtc.close()
+            except Exception:
+                pass
+            self._webrtc = None
+
+        if self.loop.is_running():
+            try:
+                self.run_in_loop(self._close_async(), timeout=15.0)
+            except Exception as e:
+                logger.debug("Error during _close_async: %s", e)
+            self.loop.call_soon_threadsafe(self.loop.stop)
+        if self.loop_thread.is_alive():
+            self.loop_thread.join(timeout=3.0)
+        self._frame_source = None
+
+    # ── Frame capture (OK-WW BaseCaptureMethod interface) ──
+
+    def do_get_frame(self):
+        return self.do_get_frame_wait(0)
+
+    def do_get_frame_wait(self, timeout: float):
+        if self.exit_event is not None and self.exit_event.is_set():
+            return None
+        if not self.connected():
+            return None
+
+        acquired = self._frame_lock.acquire(timeout=timeout) if timeout > 0 else self._frame_lock.acquire(False)
+        if not acquired:
+            raise CaptureBusyException("Headless browser capture is busy")
+        try:
+            if self.capture_mode == "webrtc":
+                frame = self._webrtc_frame()
+                if frame is not None:
+                    self._set_frame_source("WebRTC video")
+                    return frame
+            frame = self._screenshot_frame()
+            if frame is not None:
+                self._set_frame_source("Playwright screenshot")
+            return frame
+        finally:
+            self._frame_lock.release()
+
+    def _set_frame_source(self, source: str) -> None:
+        if source != self._frame_source:
+            logger.info("HeadlessBrowserCaptureMethod capturing from %s", source)
+            self._frame_source = source
+
+    def _webrtc_frame(self):
+        try:
+            from ok.device.capture_methods.browser_webrtc import (
+                STATUS_ENDED,
+                WebRtcFrameReceiver,
+                parse_message,
+                place_in_viewport,
+            )
+        except ImportError:
+            return None
+
+        if self._webrtc is None:
+            self._webrtc = WebRtcFrameReceiver()
+
+        if time.monotonic() >= self._next_tap_check:
+            self._next_tap_check = time.monotonic() + TAP_CHECK_INTERVAL
+            result, offset = self._run_quietly(self._install_tap_async()) or ("error", None)
+            if result != "ok":
+                if result == "ws-failed":
+                    logger.warning(
+                        "WebRTC tap loopback connection failed; retrying in %.0fs",
+                        TAP_RETRY_AFTER_FAILURE,
+                    )
+                    self._next_tap_check = time.monotonic() + TAP_RETRY_AFTER_FAILURE
+                self._webrtc.disconnect()
+                return None
+            self._tap_offset = offset or (0.0, 0.0)
+
+        message = self._webrtc.request()
+        if message is None:
+            return None
+        status, frame, content_rect, element_rect = parse_message(message)
+        if status == STATUS_ENDED:
+            self._webrtc.disconnect()
+            self._next_tap_check = 0.0
+        if frame is None:
+            return None
+        return place_in_viewport(frame, content_rect, element_rect, self._size, self._tap_offset)
+
+    async def _install_tap_async(self):
+        from ok.device.capture_methods.browser_webrtc import TAP_JS
+
+        page = self.page
+        if page is None:
+            return "no-video", None
+        frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
+        result = "no-video"
+        for frame in frames:
+            try:
+                await self._allow_loopback_async(frame.url)
+                status = await frame.evaluate(TAP_JS, {"wsUrl": self._webrtc.url})
+                if status == "ws-failed":
+                    result = status
+                if status != "ok":
+                    continue
+                if frame == page.main_frame:
+                    return "ok", (0.0, 0.0)
+                box = await (await frame.frame_element()).bounding_box()
+                if box is not None:
+                    return "ok", (box["x"], box["y"])
+            except Exception as e:
+                logger.debug("WebRTC tap skipped in %s: %s", frame.url, e)
+        return result, None
+
+    async def _allow_loopback_async(self, url: str) -> None:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https"):
+            return
+        origin = f"{parts.scheme}://{parts.netloc}"
+        if origin in self._loopback_origins:
+            return
+        self._loopback_origins.add(origin)
+        try:
+            await self.browser.grant_permissions(["local-network-access"], origin=origin)
+        except Exception:
+            pass
+
+    def _screenshot_frame(self):
+        data = self._run_quietly(self.page.screenshot(type="png", timeout=SCREENSHOT_TIMEOUT_MS))
+        if not data:
+            return None
+        import cv2
+        import numpy as np
+
+        return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+
+    # ── Fast Web preview & raw screenshot helpers ──
+
+    def capture_jpeg(self, quality: int = 75, width: int | None = None) -> bytes | None:
+        """Capture viewport JPEG directly from Chromium compositor via CDP (fast & low CPU)."""
+        if not self.connected():
+            return None
+        vw, vh = self._size
+        scale = min(1.0, max(0.2, width / vw)) if (width and vw > 0) else 1.0
+        q = max(10, min(95, int(quality)))
+
+        async def _cdp_shot() -> bytes | None:
+            if self._cdp is not None:
+                try:
+                    res = await self._cdp.send(
+                        "Page.captureScreenshot",
+                        {
+                            "format": "jpeg",
+                            "quality": q,
+                            "clip": {"x": 0, "y": 0, "width": vw, "height": vh, "scale": scale},
+                        },
+                    )
+                    return base64.b64decode(res["data"])
+                except Exception as e:
+                    logger.debug("CDP captureScreenshot failed, falling back to Playwright JPEG: %s", e)
+            return await self.page.screenshot(type="jpeg", quality=q, timeout=SCREENSHOT_TIMEOUT_MS)
+
+        return self._run_quietly(_cdp_shot(), timeout=10.0)
+
+    def capture_png(self) -> bytes | None:
+        if not self.connected():
+            return None
+        return self._run_quietly(self.page.screenshot(type="png", timeout=SCREENSHOT_TIMEOUT_MS), timeout=10.0)
+
+    def has_live_webrtc_video(self) -> bool:
+        return self._frame_source == "WebRTC video" and self._webrtc is not None and self._webrtc.connected
+
+    # ── Remote interaction & DOM inspection helpers (for Web UI, Operator API & KuroCloud) ──
+
+    def remote_click(self, x: float, y: float, button: str = "left", delay_ms: int = 30) -> bool:
+        if not self.connected():
+            return False
+
+        async def _act() -> bool:
+            await self.page.mouse.click(float(x), float(y), button=button, delay=max(0, int(delay_ms)))
+            return True
+
+        return bool(self._run_quietly(_act(), timeout=10.0))
+
+    def remote_pointer(self, action: str, x: float, y: float, button: str = "left") -> bool:
+        if not self.connected():
+            return False
+
+        async def _act() -> bool:
+            fx, fy = float(x), float(y)
+            if action == "down":
+                await self.page.mouse.move(fx, fy)
+                await self.page.mouse.down(button=button)
+            elif action == "move":
+                await self.page.mouse.move(fx, fy)
+            elif action == "up":
+                await self.page.mouse.move(fx, fy)
+                await self.page.mouse.up(button=button)
+            else:
+                raise ValueError(f"Unsupported pointer action: {action}")
+            return True
+
+        return bool(self._run_quietly(_act(), timeout=10.0))
+
+    def remote_drag(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        duration_ms: int = 350,
+        steps: int = 16,
+        button: str = "left",
+    ) -> bool:
+        if not self.connected():
+            return False
+
+        async def _act() -> bool:
+            n = max(4, min(60, int(steps)))
+            await self.page.mouse.move(float(x1), float(y1))
+            await self.page.mouse.down(button=button)
+            sleep_s = max(0.005, (duration_ms / 1000.0) / n)
+            for i in range(1, n + 1):
+                ratio = i / n
+                await self.page.mouse.move(float(x1) + (float(x2) - float(x1)) * ratio,
+                                           float(y1) + (float(y2) - float(y1)) * ratio)
+                await asyncio.sleep(sleep_s)
+            await self.page.mouse.up(button=button)
+            return True
+
+        return bool(self._run_quietly(_act(), timeout=15.0))
+
+    def remote_wheel(self, x: float, y: float, delta_y: float = 0, delta_x: float = 0) -> bool:
+        if not self.connected():
+            return False
+
+        async def _act() -> bool:
+            if x >= 0 and y >= 0:
+                await self.page.mouse.move(float(x), float(y))
+            await self.page.mouse.wheel(float(delta_x), float(delta_y))
+            return True
+
+        return bool(self._run_quietly(_act(), timeout=10.0))
+
+    def remote_key(self, key: str, action: str = "press", delay_ms: int = 30) -> bool:
+        if not self.connected():
+            return False
+
+        async def _act() -> bool:
+            if action == "down":
+                await self.page.keyboard.down(key)
+            elif action == "up":
+                await self.page.keyboard.up(key)
+            else:
+                await self.page.keyboard.press(key, delay=max(0, int(delay_ms)))
+            return True
+
+        return bool(self._run_quietly(_act(), timeout=10.0))
+
+    def remote_type_text(self, text: str, delay_ms: int = 20) -> bool:
+        if not self.connected():
+            return False
+
+        async def _act() -> bool:
+            await self.page.keyboard.type(str(text), delay=max(0, int(delay_ms)))
+            return True
+
+        return bool(self._run_quietly(_act(), timeout=15.0))
+
+    def reload_page(self) -> bool:
+        if not self.connected():
+            return False
+
+        async def _act() -> bool:
+            await self.page.reload(wait_until="domcontentloaded", timeout=30000)
+            return True
+
+        return bool(self._run_quietly(_act(), timeout=35.0))
+
+    def goto_url(self, url: str) -> bool:
+        if not self.connected():
+            return False
+
+        async def _act() -> bool:
+            await self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            return True
+
+        return bool(self._run_quietly(_act(), timeout=35.0))
+
+    def get_current_url(self) -> str:
+        if not self.connected():
+            return ""
+        try:
+            return str(self.page.url)
+        except Exception:
+            return ""
+
+    def evaluate_js(self, script: str, arg: Any = None) -> Any:
+        if not self.connected():
+            return None
+
+        async def _act() -> Any:
+            if arg is None:
+                return await self.page.evaluate(script)
+            return await self.page.evaluate(script, arg)
+
+        return self._run_quietly(_act(), timeout=10.0)
+
+    def get_visible_text(self) -> str:
+        text = self.evaluate_js("() => (document.body && document.body.innerText) ? document.body.innerText : ''")
+        return str(text or "")
+
+    def export_storage_state(self) -> dict[str, Any] | None:
+        if self.browser is None:
+            return None
+        return self._run_quietly(self.browser.storage_state(), timeout=10.0)

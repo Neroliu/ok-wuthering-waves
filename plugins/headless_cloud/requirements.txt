@@ -1,0 +1,23 @@
+# Cross-platform / Linux headless cloud gaming dependencies for OK-WW.
+# Used by Dockerfile and Linux installations alongside:
+#   pip install --no-deps ok-script==3.0.15b2
+#
+# Windows-only packages (pywin32, pycaw, pydirectinput, ok-pyside-minimal, ok-d3dshot)
+# are intentionally excluded and bridged by plugins/headless_cloud/win32_compat.py.
+
+playwright>=1.48.0
+opencv-python-headless>=4.10.0
+numpy>=1.26.4
+Pillow>=10.4.0
+onnxocr-ppocrv6>=0.0.1
+OpenCC==1.2.0
+openvino>=2025.0.0
+psutil>=6.0.0
+requests>=2.32.3
+pyappify[standalone]>=1.0.21
+dulwich>=1.2.0
+cryptography>=43.0.0
+starlette>=0.40.0
+uvicorn>=0.32.0
+sse-starlette>=2.1.0
+typing-extensions>=4.11.0
