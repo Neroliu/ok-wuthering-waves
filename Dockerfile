@@ -22,8 +22,10 @@ ENV PYTHONUNBUFFERED=1 \
 
 # System Chromium + CJK fonts (required for Chinese cloud game UI & OCR) + OpenCV/ONNX libs + tini
 RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
         chromium \
         fonts-noto-cjk \
+        libatomic1 \
         libgl1 \
         libglib2.0-0 \
         libgomp1 \
