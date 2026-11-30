@@ -827,3 +827,164 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         if self.browser is None:
             return None
         return self._run_quietly(self.browser.storage_state(), timeout=10.0)
+
+    def evaluate_all_frames(self, script: str, arg: Any = None) -> list[dict[str, Any]]:
+        if not self.connected():
+            return []
+
+        async def _act() -> list[dict[str, Any]]:
+            main_frame = self.page.main_frame
+            frames = [main_frame] + [f for f in self.page.frames if f != main_frame]
+            results: list[dict[str, Any]] = []
+            for frame in frames:
+                is_main = frame == main_frame
+                offset = [0.0, 0.0]
+                if not is_main:
+                    try:
+                        el = await frame.frame_element()
+                        box = await el.bounding_box()
+                        if box is None:
+                            raise ValueError("frame has no bounding box")
+                        offset = [float(box["x"]), float(box["y"])]
+                    except Exception:
+                        offset = [0.0, 0.0]
+                try:
+                    if arg is not None:
+                        res = await frame.evaluate(script, arg)
+                    else:
+                        res = await frame.evaluate(script)
+                except Exception as e:
+                    logger.debug("Frame evaluate failed for %s: %s", frame.url, e)
+                    continue
+                results.append({
+                    "url": frame.url,
+                    "is_main": is_main,
+                    "offset": offset,
+                    "result": res,
+                })
+            return results
+
+        result = self._run_quietly(_act(), timeout=15.0)
+        return result if isinstance(result, list) else []
+
+    def capture_clip_png(self, x: float, y: float, width: float, height: float) -> bytes | None:
+        if not self.connected():
+            return None
+
+        async def _act() -> bytes | None:
+            vw, vh = self._size
+            left = max(0.0, min(float(vw), float(x)))
+            top = max(0.0, min(float(vh), float(y)))
+            right = max(0.0, min(float(vw), float(x) + float(width)))
+            bottom = max(0.0, min(float(vh), float(y) + float(height)))
+            cw = right - left
+            ch = bottom - top
+            if cw < 4 or ch < 4:
+                return None
+            data = await self.page.screenshot(
+                type="png",
+                clip={"x": left, "y": top, "width": cw, "height": ch},
+                timeout=SCREENSHOT_TIMEOUT_MS,
+            )
+            return bytes(data)
+
+        result = self._run_quietly(_act(), timeout=10.0)
+        return result if isinstance(result, bytes) else None
+
+    def get_auth_signals(self) -> dict[str, Any]:
+        empty = {"has_token": False, "cookie_keys": [], "storage_keys": []}
+        if not self.connected():
+            return empty
+
+        async def _act() -> dict[str, Any]:
+            auth_hints = (
+                "token",
+                "auth",
+                "session",
+                "jwt",
+                "oauth",
+                "uid",
+                "userid",
+                "user_id",
+                "userinfo",
+                "user_info",
+                "kuro_user",
+            )
+            non_auth_hints = (
+                "device",
+                "fingerprint",
+                "uuid",
+                "distinct_id",
+                "hm_lvt",
+                "hm_lpvt",
+                "sensors",
+                "lang",
+                "theme",
+                "setting",
+                "config",
+                "guide",
+                "agree",
+                "history",
+                "last_login",
+                "login_type",
+            )
+
+            def _is_auth_key(key: Any) -> bool:
+                name = str(key).lower()
+                if name == "fp" or any(hint in name for hint in non_auth_hints):
+                    return False
+                return any(hint in name for hint in auth_hints)
+
+            cookie_keys: list[str] = []
+            try:
+                cookies = await self.browser.cookies()
+            except Exception as e:
+                logger.debug("Reading cookies for auth signals failed: %s", e)
+                cookies = []
+            for cookie in cookies or []:
+                try:
+                    name = cookie.get("name")
+                    value = cookie.get("value")
+                except Exception:
+                    continue
+                if not name or value is None or str(value) == "":
+                    continue
+                key = str(name)
+                if _is_auth_key(key) and key not in cookie_keys:
+                    cookie_keys.append(key)
+
+            storage_keys: list[str] = []
+            try:
+                keys = await self.page.evaluate(
+                    """() => {
+                        const out = [];
+                        for (const store of [window.localStorage, window.sessionStorage]) {
+                            try {
+                                if (!store) continue;
+                                for (let i = 0; i < store.length; i++) {
+                                    const key = store.key(i);
+                                    if (key === null) continue;
+                                    const value = store.getItem(key);
+                                    if (value !== null && value !== '') out.push(key);
+                                }
+                            } catch (e) {}
+                        }
+                        return out;
+                    }"""
+                )
+            except Exception as e:
+                logger.debug("Reading web storage for auth signals failed: %s", e)
+                keys = []
+            for raw_key in keys or []:
+                key = str(raw_key)
+                if _is_auth_key(key) and key not in storage_keys:
+                    storage_keys.append(key)
+
+            return {
+                "has_token": bool(cookie_keys or storage_keys),
+                "cookie_keys": cookie_keys,
+                "storage_keys": storage_keys,
+            }
+
+        result = self._run_quietly(_act(), timeout=10.0)
+        return result if isinstance(result, dict) else dict(empty)

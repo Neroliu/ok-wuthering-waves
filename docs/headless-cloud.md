@@ -131,4 +131,68 @@ curl -X POST http://127.0.0.1:5074/api/operator/call \
   -d '{"method": "click", "params": {"x": 960, "y": 540}}'
 ```
 
+### 云游戏分步登录（手机号验证码）
+
+登录拆分为多个可独立调用的步骤，便于在无头浏览器中逐步推进、观察阶段并处理人机验证。以下命令默认 `BASE=http://127.0.0.1:5074`、`TOKEN=change-me`：
+
+```bash
+BASE=http://127.0.0.1:5074
+TOKEN=change-me
+
+# 1) 拉起登录框（打开云端登录页面并轮询登录态；可选 timeout / poll_interval）
+curl -X POST "$BASE/api/cloudgame/login/open" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"timeout": 5.0, "poll_interval": 0.4}'
+
+# 2) 填入手机号并勾选协议（agree 默认为 true）
+curl -X POST "$BASE/api/cloudgame/login/phone" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"phone": "13800000000", "agree": true}'
+
+# 3) 获取短信验证码（可选 timeout / poll_interval）
+curl -X POST "$BASE/api/cloudgame/login/code/send" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"timeout": 4.0, "poll_interval": 0.4}'
+
+# 4) 人机验证（如触发）：先查询状态，判断 captcha_required / captcha.box / captcha.hint
+curl -H "Authorization: Bearer $TOKEN" "$BASE/api/cloudgame/login/captcha"
+
+# 4.1) 下载当前人机验证截图（PNG，便于人工查看；未触发验证时返回 404）
+curl -H "Authorization: Bearer $TOKEN" "$BASE/api/cloudgame/login/captcha/image" -o captcha.png
+
+# 4.2) 人工在实时画面上完成拖动/点选后，或需要重新获取题目时，刷新人机验证
+curl -X POST "$BASE/api/cloudgame/login/captcha/interact" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"action": "refresh"}'
+
+# 如需程序化转发人工拖动/点选（坐标均相对于视口，relative_to_box=true 时相对于验证框）
+curl -X POST "$BASE/api/cloudgame/login/captcha/interact" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"action": "drag", "x1": 100, "y1": 200, "x2": 260, "y2": 200, "relative_to_box": true}'
+
+# 5) 填入短信验证码
+curl -X POST "$BASE/api/cloudgame/login/code/input" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"code": "123456"}'
+
+# 6) 提交登录并严格校验登录态（可选 timeout / poll_interval）
+#    只有确认真实登录成功时才返回 HTTP 200 且 data.logged_in = true；
+#    未登录或校验超时返回 HTTP 400、success = false，需根据 data.stage / error_message 继续处理。
+curl -X POST "$BASE/api/cloudgame/login/submit" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"account_tag": "default", "timeout": 15.0, "poll_interval": 0.5}'
+
+# 7) 随时查询实时登录态（也用于轮询倒计时、阶段与错误信息）
+curl -H "Authorization: Bearer $TOKEN" "$BASE/api/cloudgame/login/status"
+```
+
+`login/status` 返回的 `data` 包含 `logged_in`、`stage`、`state`、`captcha_required`、`captcha`（`active`/`box`/`hint`）、`sms_countdown`、`error_message`、`login_dialog_visible` 等字段。`login/open`、`login/phone`、`login/code/send`、`login/code/input` 等步骤只推进流程，**不会**把未登录状态伪装为成功；只有 `login/submit` 在真实登录成功后才会返回 HTTP 200 与 `logged_in: true`。
+
 完整接口定义可访问 `GET /openapi.json`。

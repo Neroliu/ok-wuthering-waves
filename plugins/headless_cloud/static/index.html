@@ -79,6 +79,17 @@
       border: 1px solid var(--err); color: #ffb3b8; display: none;
     }
     .banner.show { display: block; }
+    .login-status {
+      display: flex; flex-direction: column; gap: 6px; padding: 8px 10px;
+      border-radius: 8px; background: #121925; border: 1px solid var(--border);
+    }
+    .login-status.warn { border-color: var(--warn); }
+    .login-status-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+    .login-status-error { font-size: 12px; color: var(--err); display: none; word-break: break-all; }
+    .login-status-captcha {
+      display: none; font-size: 12px; color: var(--warn); font-weight: 600; line-height: 1.4;
+      padding: 6px 8px; border-radius: 6px; background: rgba(245,185,66,0.12); border: 1px dashed var(--warn);
+    }
     .task-list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; padding-right: 2px; }
     .task-item {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -184,6 +195,18 @@
       <!-- Tab 1: SMS Login & Chinese Task Launcher -->
       <div id="tabMain" class="tab-pane active">
         <div style="font-weight:600;">手机号验证码登录（登录态自动持久化）</div>
+        <div id="loginStatusBar" class="login-status">
+          <div class="login-status-row">
+            <span id="loginStatePill" class="pill warn">未登录</span>
+            <span id="loginStageText">阶段: -</span>
+            <span id="loginCountdownText">倒计时: -</span>
+          </div>
+          <div id="loginErrorText" class="login-status-error"></div>
+          <div id="loginCaptchaHint" class="login-status-captcha">需要人工完成人机验证，请在左侧实时画面拖动/点选</div>
+          <div class="row" id="loginCaptchaActions" style="display:none;">
+            <button class="small" onclick="refreshCaptcha()">刷新人机验证</button>
+          </div>
+        </div>
         <div class="grid2">
           <div>
             <label>账号标签 (Profile 隔离)</label>
@@ -195,14 +218,19 @@
           </div>
         </div>
         <div class="row">
-          <button class="primary" onclick="sendSms()">1. 填入手机号并获取验证码</button>
+          <button class="primary" onclick="loginOpen()">1. 拉起登录框</button>
+          <button onclick="loginPhone()">2. 填入手机号</button>
+          <button onclick="loginSendCode()">3. 获取验证码</button>
+          <button onclick="refreshLoginStatus()">刷新登录状态</button>
         </div>
         <div class="row">
           <input id="smsCodeInput" placeholder="输入收到的短信验证码" style="flex:1" />
-          <button class="primary" onclick="verifySms()">2. 填入并登录</button>
+          <button onclick="loginInputCode()">4. 填入验证码</button>
+          <button class="primary" onclick="loginSubmit()">5. 提交登录并校验</button>
         </div>
         <div style="font-size:12px;color:var(--muted);">
-          提示：若点击获取验证码后弹出图形/滑块人机验证，直接在左侧实时画面上用鼠标手动拖动或点选即可完成。
+          提示：若点击获取验证码后弹出图形/滑块人机验证，直接在左侧实时画面上用鼠标手动拖动或点选即可完成；
+          也可点击上方“刷新人机验证”重新获取题目。
         </div>
 
         <hr style="border:0;border-top:1px solid var(--border);width:100%;" />
@@ -488,14 +516,78 @@
       await apiPost('/api/operator/call', { method: 'press_key', params: { key } });
     }
 
-    async function sendSms() {
-      const phone = document.getElementById('phoneInput').value.trim();
-      await apiPost('/api/cloudgame/sms/send', { phone });
+    function setLoginLoggedIn(loggedIn) {
+      const pill = document.getElementById('loginStatePill');
+      if (!pill) return;
+      pill.textContent = loggedIn ? '已登录' : '未登录';
+      pill.className = 'pill ' + (loggedIn ? 'ok' : 'warn');
     }
 
-    async function verifySms() {
+    function applyLoginStatus(res) {
+      const st = (res && res.data) || {};
+      const bar = document.getElementById('loginStatusBar');
+      if (!bar) return;
+      setLoginLoggedIn(!!st.logged_in);
+      const stage = st.stage || st.state || '-';
+      const countdown = Number(st.sms_countdown || 0);
+      const error = st.error_message || '';
+      const captcha = !!st.captcha_required;
+      document.getElementById('loginStageText').textContent = '阶段: ' + stage;
+      document.getElementById('loginCountdownText').textContent =
+        countdown > 0 ? ('倒计时: ' + countdown + ' 秒') : '倒计时: -';
+      const errEl = document.getElementById('loginErrorText');
+      errEl.textContent = error ? ('错误: ' + error) : '';
+      errEl.style.display = error ? 'block' : 'none';
+      document.getElementById('loginCaptchaHint').style.display = captcha ? 'block' : 'none';
+      document.getElementById('loginCaptchaActions').style.display = captcha ? 'flex' : 'none';
+      bar.classList.toggle('warn', captcha);
+    }
+
+    async function refreshLoginStatus(showToast = true) {
+      const res = await apiFetch('/api/cloudgame/login/status');
+      applyLoginStatus(res);
+      if (showToast) toast(res.success ? '登录状态已刷新' : (res.message || '刷新登录状态失败'), !res.success);
+      return res;
+    }
+
+    async function loginStep(path, body = {}) {
+      const res = await apiPost(path, body);
+      applyLoginStatus(res);
+      return res;
+    }
+
+    function loginOpen() {
+      return loginStep('/api/cloudgame/login/open');
+    }
+
+    function loginPhone() {
+      const phone = document.getElementById('phoneInput').value.trim();
+      if (!phone) {
+        toast('请先输入手机号', true);
+        return Promise.resolve(null);
+      }
+      return loginStep('/api/cloudgame/login/phone', { phone, agree: true });
+    }
+
+    function loginSendCode() {
+      return loginStep('/api/cloudgame/login/code/send');
+    }
+
+    function loginInputCode() {
       const code = document.getElementById('smsCodeInput').value.trim();
-      await apiPost('/api/cloudgame/sms/verify', { code, account_tag: currentAccountTag() });
+      if (!code) {
+        toast('请先输入短信验证码', true);
+        return Promise.resolve(null);
+      }
+      return loginStep('/api/cloudgame/login/code/input', { code });
+    }
+
+    function loginSubmit() {
+      return loginStep('/api/cloudgame/login/submit', { account_tag: currentAccountTag() });
+    }
+
+    function refreshCaptcha() {
+      return loginStep('/api/cloudgame/login/captcha/interact', { action: 'refresh' });
     }
 
     async function loadTasksAndConfigs() {
@@ -915,6 +1007,7 @@
       if (!res || !res.success) return;
       const cloud = res.data.cloud || {};
       lastCloudConnected = !!cloud.connected;
+      setLoginLoggedIn(!!cloud.logged_in);
       const task = res.data.task || {};
       const cp = document.getElementById('cloudPill');
       cp.textContent = cloud.state + (cloud.frame_source && cloud.frame_source !== 'none' ? ' · ' + cloud.frame_source : '');
@@ -950,6 +1043,7 @@
       loadTasksAndConfigs();
       loadSettings();
       refreshStatus();
+      refreshLoginStatus(false);
       connectLogs();
     }
 

@@ -65,6 +65,15 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/cloudgame/reload": {"post": {"summary": "Reload cloud page"}},
             "/api/cloudgame/sms/send": {"post": {"summary": "Phone SMS login helper: send code"}},
             "/api/cloudgame/sms/verify": {"post": {"summary": "Phone SMS login helper: submit code"}},
+            "/api/cloudgame/login/status": {"get": {"summary": "Cloud game stepwise login status"}},
+            "/api/cloudgame/login/open": {"post": {"summary": "Open cloud game login page and poll"}},
+            "/api/cloudgame/login/phone": {"post": {"summary": "Input phone number and accept terms"}},
+            "/api/cloudgame/login/code/send": {"post": {"summary": "Send SMS login code and poll"}},
+            "/api/cloudgame/login/captcha": {"get": {"summary": "Fetch current captcha state"}},
+            "/api/cloudgame/login/captcha/image": {"get": {"summary": "Fetch current captcha image (PNG)"}},
+            "/api/cloudgame/login/captcha/interact": {"post": {"summary": "Interact with a captcha action"}},
+            "/api/cloudgame/login/code/input": {"post": {"summary": "Input SMS login code"}},
+            "/api/cloudgame/login/submit": {"post": {"summary": "Submit login and require logged-in state"}},
             "/api/vision/test": {"post": {"summary": "Test OpenAI-compatible multimodal LLM connection"}},
             "/api/vision/locate": {"post": {"summary": "Locate template or prompt target via LLM vision"}},
             "/api/vision/analyze": {"post": {"summary": "Analyze current screen via LLM vision"}},
@@ -236,8 +245,71 @@ class HeadlessApiService:
                 tag = payload.get("account_tag") or (self.runtime.settings_store.get().get("cloud") or {}).get(
                     "account_tag", "default"
                 )
-                res = self.runtime.cloud.sms_verify_code(code, account_tag=tag)
-                return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
+                timeout = float(payload.get("timeout", 15.0))
+                poll_interval = float(payload.get("poll_interval", 0.5))
+                res = self.runtime.cloud.sms_verify_code(
+                    code, account_tag=tag, timeout=timeout, poll_interval=poll_interval
+                )
+                ok = bool(res.get("ok")) and bool(res.get("logged_in"))
+                return (200 if ok else 400), envelope(ok, res.get("message", ""), res)
+
+            # Cloud game stepwise login
+            if m == "GET" and p == "/api/cloudgame/login/status":
+                res = self.runtime.cloud.login_status()
+                return 200, envelope(bool(res.get("ok", True)), res.get("message", "ok"), res)
+            if m == "POST" and p == "/api/cloudgame/login/open":
+                timeout = float(payload.get("timeout", 5.0))
+                poll_interval = float(payload.get("poll_interval", 0.4))
+                res = self.runtime.cloud.login_open(timeout=timeout, poll_interval=poll_interval)
+                return (200 if res.get("ok") else 400), envelope(
+                    bool(res.get("ok")), res.get("message", ""), res
+                )
+            if m == "POST" and p == "/api/cloudgame/login/phone":
+                phone = str(payload.get("phone", ""))
+                agree = bool(payload.get("agree", True))
+                res = self.runtime.cloud.login_input_phone(phone, agree=agree)
+                return (200 if res.get("ok") else 400), envelope(
+                    bool(res.get("ok")), res.get("message", ""), res
+                )
+            if m == "POST" and p == "/api/cloudgame/login/code/send":
+                timeout = float(payload.get("timeout", 4.0))
+                poll_interval = float(payload.get("poll_interval", 0.4))
+                res = self.runtime.cloud.login_send_code(timeout=timeout, poll_interval=poll_interval)
+                return (200 if res.get("ok") else 400), envelope(
+                    bool(res.get("ok")), res.get("message", ""), res
+                )
+            if m == "GET" and p == "/api/cloudgame/login/captcha":
+                res = self.runtime.cloud.login_get_captcha()
+                return 200, envelope(bool(res.get("ok", True)), res.get("message", ""), res)
+            if m == "POST" and p == "/api/cloudgame/login/captcha/interact":
+                action = str(payload.get("action", ""))
+                wait_after = float(payload.get("wait_after", 1.5))
+                raw_params = payload.get("params")
+                if isinstance(raw_params, dict):
+                    params = raw_params
+                else:
+                    params = {k: v for k, v in payload.items() if k not in ("action", "wait_after")}
+                res = self.runtime.cloud.login_interact_captcha(action, params, wait_after=wait_after)
+                return (200 if res.get("ok") else 400), envelope(
+                    bool(res.get("ok")), res.get("message", ""), res
+                )
+            if m == "POST" and p == "/api/cloudgame/login/code/input":
+                code = str(payload.get("code", ""))
+                res = self.runtime.cloud.login_input_code(code)
+                return (200 if res.get("ok") else 400), envelope(
+                    bool(res.get("ok")), res.get("message", ""), res
+                )
+            if m == "POST" and p == "/api/cloudgame/login/submit":
+                tag = payload.get("account_tag") or (self.runtime.settings_store.get().get("cloud") or {}).get(
+                    "account_tag", "default"
+                )
+                timeout = float(payload.get("timeout", 15.0))
+                poll_interval = float(payload.get("poll_interval", 0.5))
+                res = self.runtime.cloud.login_submit(account_tag=tag, timeout=timeout, poll_interval=poll_interval)
+                ok = bool(res.get("ok")) and bool(res.get("logged_in"))
+                if ok:
+                    return 200, envelope(True, res.get("message", "ok"), res)
+                return 400, envelope(False, res.get("message", "登录未成功"), res)
 
             # Multimodal LLM vision
             if m == "POST" and p == "/api/vision/test":
@@ -335,6 +407,12 @@ class HeadlessApiService:
             return 503, json.dumps(envelope(False, "Screenshot unavailable")).encode("utf-8"), "application/json"
         return 200, data, media
 
+    def get_captcha_image_bytes(self) -> tuple[int, bytes, str]:
+        data = self.runtime.cloud.login_get_captcha_image()
+        if isinstance(data, (bytes, bytearray)) and data:
+            return 200, bytes(data), "image/png"
+        return 404, json.dumps(envelope(False, "No active captcha")).encode("utf-8"), "application/json"
+
 
 def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = None):
     """Build Starlette ASGI application hosting the REST API, SSE logs, and Web Console."""
@@ -363,6 +441,15 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
         status, data, media = await asyncio.to_thread(
             service.get_screenshot_bytes, fmt=fmt, quality=quality, width=width
         )
+        return Response(content=data, status_code=status, media_type=media, headers={"Cache-Control": "no-store"})
+
+    async def captcha_image_endpoint(request: Request) -> Response:
+        if not service.is_authorized(
+            auth_header=request.headers.get("authorization", ""),
+            query_token=request.query_params.get("token", ""),
+        ):
+            return JSONResponse(envelope(False, "Unauthorized"), status_code=401)
+        status, data, media = await asyncio.to_thread(service.get_captcha_image_bytes)
         return Response(content=data, status_code=status, media_type=media, headers={"Cache-Control": "no-store"})
 
     async def logs_stream_endpoint(request: Request) -> Response:
@@ -418,6 +505,7 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
         Route("/", index_page, methods=["GET"]),
         Route("/openapi.json", api_catchall, methods=["GET"]),
         Route("/api/backend/screenshot", screenshot_endpoint, methods=["GET"]),
+        Route("/api/cloudgame/login/captcha/image", captcha_image_endpoint, methods=["GET"]),
         Route("/api/backend/logs/stream", logs_stream_endpoint, methods=["GET"]),
         Route("/api/{rest:path}", api_catchall, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]),
     ]
@@ -499,6 +587,19 @@ def _run_stdlib_server(runtime: HeadlessRuntime, host: str, port: int) -> None:
                 st, data, media = service.get_screenshot_bytes(
                     fmt=query.get("format", "jpeg"), quality=int(query.get("quality", "70")), width=w
                 )
+                self.send_response(st)
+                self.send_header("Content-Type", media)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            if self.command == "GET" and path == "/api/cloudgame/login/captcha/image":
+                if not service.is_authorized(auth_header=auth, query_token=query.get("token", "")):
+                    self._send_json(401, envelope(False, "Unauthorized"))
+                    return
+                st, data, media = service.get_captcha_image_bytes()
                 self.send_response(st)
                 self.send_header("Content-Type", media)
                 self.send_header("Cache-Control", "no-store")

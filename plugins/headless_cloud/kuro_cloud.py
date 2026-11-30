@@ -25,116 +25,6 @@ from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
 
 logger = logging.getLogger("headless_cloud.kuro")
 
-_SMS_SEND_JS = r"""(phone) => {
-  const isVisible = (el) => {
-    if (!el) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
-  };
-  const setInputValue = (input, val) => {
-    input.focus();
-    const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-    if (proto && proto.set) {
-      proto.set.call(input, val);
-    } else {
-      input.value = val;
-    }
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-  };
-
-  // 1. Find phone input
-  const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
-  let phoneInput = inputs.find((el) => {
-    const hint = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.ariaLabel || '') + ' ' + (el.type || '')).toLowerCase();
-    return hint.includes('手机') || hint.includes('phone') || hint.includes('tel') || hint.includes('账号');
-  });
-  if (!phoneInput && inputs.length > 0) {
-    phoneInput = inputs[0];
-  }
-  if (!phoneInput) {
-    return { ok: false, stage: 'phone_input_not_found', message: '未在页面中找到手机号输入框，请在左侧实时画面中手动操作' };
-  }
-  setInputValue(phoneInput, phone);
-
-  // 2. Tick agreement checkbox if unchecked
-  const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"], [role="checkbox"], .checkbox, .agree-checkbox'))
-    .filter(isVisible);
-  for (const cb of checkboxes) {
-    const checked = cb.checked === true || cb.getAttribute('aria-checked') === 'true' || cb.className.includes('checked') || cb.className.includes('active');
-    if (!checked) {
-      try { cb.click(); } catch (e) {}
-    }
-  }
-
-  // 3. Click "获取验证码" / "发送验证码" button
-  const clickables = Array.from(document.querySelectorAll('button, div, span, a')).filter(isVisible);
-  const sendBtn = clickables.find((el) => {
-    const txt = (el.innerText || el.textContent || '').trim();
-    return txt.length <= 16 && (txt.includes('获取验证码') || txt.includes('发送验证码') || txt.includes('重新获取'));
-  });
-  if (!sendBtn) {
-    return { ok: false, stage: 'send_button_not_found', message: '已填入手机号，但未找到“获取验证码”按钮，请在左侧实时画面点击' };
-  }
-  sendBtn.click();
-  return { ok: true, stage: 'code_requested', message: '已填入手机号并点击获取验证码' };
-}"""
-
-_SMS_VERIFY_JS = r"""(code) => {
-  const isVisible = (el) => {
-    if (!el) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
-  };
-  const setInputValue = (input, val) => {
-    input.focus();
-    const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-    if (proto && proto.set) {
-      proto.set.call(input, val);
-    } else {
-      input.value = val;
-    }
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-  };
-
-  const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
-  let codeInput = inputs.find((el) => {
-    const hint = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.ariaLabel || '')).toLowerCase();
-    return hint.includes('验证码') || hint.includes('code') || hint.includes('sms');
-  });
-  if (!codeInput && inputs.length >= 2) {
-    codeInput = inputs[1];
-  }
-  if (!codeInput) {
-    return { ok: false, stage: 'code_input_not_found', message: '未找到验证码输入框，请在左侧实时画面手动输入' };
-  }
-  setInputValue(codeInput, code);
-
-  // Ensure agreement is checked
-  const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"], [role="checkbox"]')).filter(isVisible);
-  for (const cb of checkboxes) {
-    if (cb.checked === false || cb.getAttribute('aria-checked') === 'false') {
-      try { cb.click(); } catch (e) {}
-    }
-  }
-
-  const clickables = Array.from(document.querySelectorAll('button, div, span')).filter(isVisible);
-  const loginBtn = clickables.find((el) => {
-    const txt = (el.innerText || el.textContent || '').trim();
-    return txt.length <= 12 && (txt === '登录' || txt === '立即登录' || txt === '登 录' || txt === '登录/注册' || txt === '确认登录');
-  });
-  if (!loginBtn) {
-    return { ok: false, stage: 'login_button_not_found', message: '已填入验证码，但未找到登录按钮，请在左侧实时画面点击登录' };
-  }
-  loginBtn.click();
-  return { ok: true, stage: 'login_submitted', message: '已填入验证码并提交登录' };
-}"""
-
 _CLICK_TEXT_JS = r"""(candidates) => {
   const isVisible = (el) => {
     if (!el) return false;
@@ -157,13 +47,476 @@ _CLICK_TEXT_JS = r"""(candidates) => {
   return { clicked: false, text: '' };
 }"""
 
-_DETECT_CAPTCHA_JS = r"""() => {
-  const text = (document.body && document.body.innerText) ? document.body.innerText : '';
-  const hasCaptchaText = /请完成安全验证|拖动滑块|向右滑动|安全验证|点击图中|图形验证码/.test(text);
-  const hasCaptchaDom = Boolean(document.querySelector(
-    '.geetest_panel, .geetest_box, [class*="geetest"], [class*="captcha"], [id*="captcha"], iframe[src*="captcha"]'
-  ));
-  return hasCaptchaText || hasCaptchaDom;
+_INSPECT_LOGIN_JS = r"""() => {
+  const result = {
+    text: '',
+    login_dialog_visible: false,
+    login_trigger_visible: false,
+    user_profile_visible: false,
+    captcha_active: false,
+    captcha_box: null,
+    captcha_hint: '',
+    sms_countdown: 0,
+    sms_sent_toast: false,
+    error_message: '',
+  };
+  const body = document.body;
+  if (!body) return result;
+  const text = body.innerText || '';
+  result.text = text;
+
+  const isVisible = (el) => {
+    if (!el) return false;
+    try {
+      const style = window.getComputedStyle(el);
+      if (!style) return false;
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 1 && r.height > 1;
+    } catch (e) {
+      return false;
+    }
+  };
+  const textOf = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const hintOf = (el) => (
+    ((el && el.placeholder) || '') + ' ' +
+    ((el && el.name) || '') + ' ' +
+    ((el && el.getAttribute && el.getAttribute('aria-label')) || '') + ' ' +
+    ((el && el.type) || '')
+  ).toLowerCase();
+  const classText = (el) => String((el && el.className) || '') + ' ' + String((el && el.id) || '');
+  const inCaptcha = (el) => {
+    let p = el;
+    for (let i = 0; i < 6 && p; i += 1) {
+      const c = classText(p).toLowerCase();
+      if (c.indexOf('geetest') >= 0 || c.indexOf('captcha') >= 0) return true;
+      p = p.parentElement;
+    }
+    return false;
+  };
+  const inDialog = (el) => {
+    let p = el;
+    for (let i = 0; i < 8 && p; i += 1) {
+      const c = String((p && p.className) || '').toLowerCase();
+      const role = String((p && p.getAttribute && p.getAttribute('role')) || '').toLowerCase();
+      if (
+        c.indexOf('dialog') >= 0 || c.indexOf('modal') >= 0 ||
+        c.indexOf('login-form') >= 0 || c.indexOf('loginform') >= 0 ||
+        c.indexOf('login-box') >= 0 || c.indexOf('loginbox') >= 0 ||
+        role === 'dialog' || p.tagName === 'FORM'
+      ) return true;
+      p = p.parentElement;
+    }
+    return false;
+  };
+
+  // 1. Login dialog / phone or code entry form
+  const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
+  let inputHintHit = false;
+  for (const el of inputs) {
+    const hint = hintOf(el);
+    if (
+      hint.indexOf('手机') >= 0 || hint.indexOf('phone') >= 0 || hint.indexOf('tel') >= 0 ||
+      hint.indexOf('mobile') >= 0 || hint.indexOf('验证码') >= 0 || hint.indexOf('code') >= 0 ||
+      hint.indexOf('sms') >= 0
+    ) {
+      inputHintHit = true;
+      break;
+    }
+  }
+  let dialogTextHit = false;
+  if (!inputHintHit) {
+    const containers = Array.from(document.querySelectorAll(
+      'form, [role="dialog"], [class*="dialog"], [class*="modal"], [class*="login"], [class*="Login"]'
+    )).filter(isVisible);
+    for (const c of containers) {
+      const t = textOf(c);
+      if (t.length > 0 && t.length <= 500 && (
+        t.indexOf('获取验证码') >= 0 || t.indexOf('手机号登录') >= 0 || t.indexOf('短信登录') >= 0
+      )) {
+        dialogTextHit = true;
+        break;
+      }
+    }
+  }
+  result.login_dialog_visible = inputHintHit || dialogTextHit;
+
+  // 2. Top-level login trigger (not a submit button inside the login dialog)
+  const triggerTexts = ['登录', '立即登录', '手机号登录', '登录/注册'];
+  const clickables = Array.from(document.querySelectorAll('button, a, div, span')).filter(isVisible);
+  for (const el of clickables) {
+    const compact = textOf(el).replace(/\s+/g, '');
+    if (!compact || compact.length > 6) continue;
+    if (triggerTexts.indexOf(compact) < 0) continue;
+    if (inDialog(el) || inCaptcha(el)) continue;
+    if (el.tagName === 'BUTTON' && String(el.type || '').toLowerCase() === 'submit') continue;
+    result.login_trigger_visible = true;
+    break;
+  }
+
+  // 3. Logged-in profile signals
+  if (
+    /1\d{2}\*{3,4}\d{4}/.test(text) ||
+    text.indexOf('退出登录') >= 0 || text.indexOf('切换账号') >= 0 || text.indexOf('注销登录') >= 0
+  ) {
+    result.user_profile_visible = true;
+  } else {
+    const profileEls = Array.from(document.querySelectorAll(
+      '[class*="avatar"], [class*="user-info"], [class*="userinfo"], [class*="user-profile"], ' +
+      '[class*="user-center"], [class*="usercenter"], img[class*="avatar"]'
+    )).filter(isVisible);
+    for (const el of profileEls) {
+      const r = el.getBoundingClientRect();
+      if (r.width >= 20 && r.height >= 20) {
+        result.user_profile_visible = true;
+        break;
+      }
+    }
+  }
+
+  // 4. Human verification (CAPTCHA) detection only; never solved here
+  const captchaSelectors = [
+    '.geetest_panel', '.geetest_box', '.geetest_widget', '[class*="geetest"]',
+    '[class*="captcha"]', '[id*="captcha"]', 'iframe[src*="captcha"]'
+  ];
+  const captchaTexts = ['请完成安全验证', '拖动滑块', '向右滑动', '安全验证', '点击图中', '图形验证码', '请按顺序点击'];
+  const captchaEls = [];
+  for (const sel of captchaSelectors) {
+    let found = [];
+    try {
+      found = Array.from(document.querySelectorAll(sel));
+    } catch (e) {
+      found = [];
+    }
+    for (const el of found) {
+      if (isVisible(el) && captchaEls.indexOf(el) < 0) captchaEls.push(el);
+    }
+  }
+  let captchaTextHit = '';
+  for (const t of captchaTexts) {
+    if (text.indexOf(t) >= 0) {
+      captchaTextHit = t;
+      break;
+    }
+  }
+  if (captchaEls.length > 0 || captchaTextHit) {
+    result.captcha_active = true;
+    let bestRect = null;
+    let bestArea = 0;
+    for (const el of captchaEls) {
+      const r = el.getBoundingClientRect();
+      const area = r.width * r.height;
+      if (area > bestArea) {
+        bestArea = area;
+        bestRect = r;
+      }
+    }
+    if (!bestRect && captchaTextHit) {
+      const candidates = Array.from(document.querySelectorAll('div, section, form, p, span')).filter(isVisible);
+      let smallest = 0;
+      for (const el of candidates) {
+        const t = textOf(el);
+        if (t.length === 0 || t.length > 300 || t.indexOf(captchaTextHit) < 0) continue;
+        const r = el.getBoundingClientRect();
+        const area = r.width * r.height;
+        if (area < 2000) continue;
+        if (smallest === 0 || area < smallest) {
+          smallest = area;
+          bestRect = r;
+        }
+      }
+    }
+    if (bestRect) {
+      result.captcha_box = {
+        x: bestRect.left,
+        y: bestRect.top,
+        width: bestRect.width,
+        height: bestRect.height,
+      };
+    }
+    let hint = '';
+    const hintSource = captchaEls.length > 0 ? textOf(captchaEls[0]) : '';
+    for (const t of captchaTexts) {
+      if (hintSource.indexOf(t) >= 0) {
+        hint = t;
+        break;
+      }
+    }
+    if (!hint && captchaTextHit) hint = captchaTextHit;
+    if (!hint && hintSource) hint = hintSource.slice(0, 60);
+    result.captcha_hint = hint;
+  }
+
+  // 5. SMS countdown / sent toast
+  let countdown = 0;
+  const cdReStrict = /^\s*(\d{1,3})\s*(?:s|S|秒)\s*$/;
+  const cdReAfter = /(\d{1,3})\s*(?:s|S|秒)\s*后/;
+  const cdReResend = /重新(?:获取|发送)\s*[（(]?\s*(\d{1,3})/;
+  const cdReDialog = /(\d{1,3})\s*(?:s|S|秒)/;
+  const shortEls = Array.from(document.querySelectorAll('button, a, span, div, p, label')).filter((el) => {
+    if (!isVisible(el)) return false;
+    const t = textOf(el);
+    return t.length > 0 && t.length <= 30;
+  });
+  for (const el of shortEls) {
+    const t = textOf(el);
+    let m = cdReResend.exec(t) || cdReAfter.exec(t) || cdReStrict.exec(t);
+    if (!m && inDialog(el)) {
+      m = cdReDialog.exec(t);
+    }
+    if (m) {
+      countdown = Math.max(countdown, parseInt(m[1], 10) || 0);
+    }
+  }
+  result.sms_countdown = countdown;
+  result.sms_sent_toast = (
+    text.indexOf('验证码已发送') >= 0 || text.indexOf('发送成功') >= 0 || text.indexOf('已发送至') >= 0
+  );
+
+  // 6. Visible error message
+  const errPatterns = [
+    '验证码错误', '验证码不正确', '验证码已过期', '验证码失效', '验证码无效', '手机号格式',
+    '请输入正确的手机号', '请先阅读并同意', '请勾选', '操作过于频繁', '发送过于频繁',
+    '发送失败', '登录失败', '请求频繁'
+  ];
+  const lines = text.split(/\n+/);
+  for (const line of lines) {
+    const clean = line.replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    let hit = false;
+    for (const p of errPatterns) {
+      if (clean.indexOf(p) >= 0) {
+        hit = true;
+        break;
+      }
+    }
+    if (hit) {
+      result.error_message = clean.slice(0, 100);
+      break;
+    }
+  }
+  return result;
+}"""
+
+_FILL_PHONE_JS = r"""({ phone, agree }) => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const setInputValue = (input, val) => {
+    input.focus();
+    const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+    if (proto && proto.set) {
+      proto.set.call(input, val);
+    } else {
+      input.value = val;
+    }
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const hintOf = (el) => (
+    ((el && el.placeholder) || '') + ' ' + ((el && el.name) || '') + ' ' +
+    ((el && el.getAttribute && el.getAttribute('aria-label')) || '') + ' ' + ((el && el.type) || '')
+  ).toLowerCase();
+
+  const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
+  let phoneInput = inputs.find((el) => {
+    const hint = hintOf(el);
+    return hint.indexOf('手机') >= 0 || hint.indexOf('phone') >= 0 || hint.indexOf('tel') >= 0 ||
+      hint.indexOf('mobile') >= 0 || hint.indexOf('账号') >= 0 || hint.indexOf('account') >= 0;
+  });
+  if (!phoneInput) return { ok: false, stage: 'phone_input_not_found' };
+  setInputValue(phoneInput, phone);
+
+  if (agree) {
+    const checkboxes = Array.from(document.querySelectorAll(
+      'input[type="checkbox"], [role="checkbox"], .checkbox, .agree-checkbox'
+    )).filter(isVisible);
+    for (const cb of checkboxes) {
+      const checked = cb.checked === true || cb.getAttribute('aria-checked') === 'true' ||
+        String(cb.className || '').indexOf('checked') >= 0;
+      if (!checked) {
+        try { cb.click(); } catch (e) {}
+      }
+    }
+  }
+
+  if (phoneInput.value !== phone) return { ok: false, stage: 'phone_write_failed' };
+  return { ok: true, stage: 'phone_filled' };
+}"""
+
+_FILL_CODE_JS = r"""(code) => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const setInputValue = (input, val) => {
+    input.focus();
+    const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+    if (proto && proto.set) {
+      proto.set.call(input, val);
+    } else {
+      input.value = val;
+    }
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const hintOf = (el) => (
+    ((el && el.placeholder) || '') + ' ' + ((el && el.name) || '') + ' ' +
+    ((el && el.getAttribute && el.getAttribute('aria-label')) || '') + ' ' + ((el && el.type) || '')
+  ).toLowerCase();
+
+  const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
+  let codeInput = inputs.find((el) => {
+    const hint = hintOf(el);
+    return hint.indexOf('验证码') >= 0 || hint.indexOf('code') >= 0 || hint.indexOf('sms') >= 0 ||
+      hint.indexOf('verify') >= 0;
+  });
+  if (!codeInput && inputs.length >= 2) {
+    codeInput = inputs[1];
+  }
+  if (!codeInput) return { ok: false, stage: 'code_input_not_found' };
+  setInputValue(codeInput, code);
+  if (codeInput.value !== code) return { ok: false, stage: 'code_write_failed' };
+  return { ok: true, stage: 'code_filled' };
+}"""
+
+_CLICK_SEND_CODE_JS = r"""() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const textOf = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const targets = ['获取验证码', '发送验证码', '重新获取', '重新发送'];
+  const els = Array.from(document.querySelectorAll('button, div, span, a')).filter(isVisible);
+  for (const t of targets) {
+    const btn = els.find((el) => {
+      const txt = textOf(el);
+      return txt.length > 0 && txt.length <= 16 && txt.indexOf(t) >= 0;
+    });
+    if (btn) {
+      try {
+        btn.click();
+      } catch (e) {
+        return { clicked: false, text: t };
+      }
+      return { clicked: true, text: t };
+    }
+  }
+  return { clicked: false, text: '' };
+}"""
+
+_CLICK_LOGIN_SUBMIT_JS = r"""({ agree }) => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const textOf = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const inCaptcha = (el) => {
+    let p = el;
+    for (let i = 0; i < 6 && p; i += 1) {
+      const c = (String((p && p.className) || '') + ' ' + String((p && p.id) || '')).toLowerCase();
+      if (c.indexOf('geetest') >= 0 || c.indexOf('captcha') >= 0) return true;
+      p = p.parentElement;
+    }
+    return false;
+  };
+  const inDialog = (el) => {
+    let p = el;
+    for (let i = 0; i < 8 && p; i += 1) {
+      const c = String((p && p.className) || '').toLowerCase();
+      const role = String((p && p.getAttribute && p.getAttribute('role')) || '').toLowerCase();
+      if (
+        c.indexOf('dialog') >= 0 || c.indexOf('modal') >= 0 ||
+        c.indexOf('login-form') >= 0 || c.indexOf('loginform') >= 0 ||
+        c.indexOf('login-box') >= 0 || c.indexOf('loginbox') >= 0 ||
+        role === 'dialog' || p.tagName === 'FORM'
+      ) return true;
+      p = p.parentElement;
+    }
+    return false;
+  };
+  if (agree) {
+    const boxes = Array.from(document.querySelectorAll(
+      'input[type="checkbox"], [role="checkbox"], .checkbox, .agree-checkbox'
+    )).filter(isVisible);
+    for (const cb of boxes) {
+      const checked = cb.checked === true || cb.getAttribute('aria-checked') === 'true' ||
+        String(cb.className || '').indexOf('checked') >= 0;
+      if (!checked) {
+        try { cb.click(); } catch (e) {}
+      }
+    }
+  }
+  const targets = ['登录', '立即登录', '登 录', '登录/注册', '确认登录'];
+  const allEls = Array.from(document.querySelectorAll('button, a, div, span')).filter((el) => isVisible(el) && !inCaptcha(el));
+  const dialogEls = allEls.filter((el) => inDialog(el) || (el.tagName === 'BUTTON' && String(el.type || '').toLowerCase() === 'submit'));
+  const groups = dialogEls.length > 0 ? [dialogEls, allEls] : [allEls];
+  for (const els of groups) {
+    for (const t of targets) {
+      const btn = els.find((el) => textOf(el) === t);
+      if (btn) {
+        try {
+          btn.click();
+        } catch (e) {
+          return { ok: false, clicked: false, text: t };
+        }
+        return { ok: true, clicked: true, text: t };
+      }
+    }
+  }
+  return { ok: false, clicked: false, text: '' };
+}"""
+
+_CLICK_CAPTCHA_REFRESH_JS = r"""() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const textOf = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const selectors = [
+    '.geetest_refresh', '[class*="refresh"]', '[aria-label*="刷新"]', '[title*="刷新"]'
+  ];
+  for (const sel of selectors) {
+    let els = [];
+    try {
+      els = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+    } catch (e) {
+      els = [];
+    }
+    for (const el of els) {
+      try {
+        el.click();
+        return { clicked: true, text: textOf(el) || sel };
+      } catch (e) {}
+    }
+  }
+  const clickables = Array.from(document.querySelectorAll('button, a, div, span, i')).filter(isVisible);
+  for (const el of clickables) {
+    const t = textOf(el);
+    if (t.length > 0 && t.length <= 8 && (t.indexOf('换一张') >= 0 || t.indexOf('刷新') >= 0)) {
+      try {
+        el.click();
+        return { clicked: true, text: t };
+      } catch (e) {}
+    }
+  }
+  return { clicked: false, text: '' };
 }"""
 
 
@@ -208,6 +561,7 @@ class KuroCloudManager:
         self.queue_info: str = ""
         self.maintenance_info: dict[str, Any] | None = None
         self._ocr_maintenance_hits: int = 0
+        self.logged_in: bool = False
 
     def _capture(self) -> HeadlessBrowserCaptureMethod | None:
         return self._capture_getter()
@@ -232,11 +586,249 @@ class KuroCloudManager:
             return {
                 "state": current_state,
                 "connected": connected,
+                "logged_in": bool(self.logged_in) if connected else False,
                 "url": cap.get_current_url() if connected else "",
                 "frame_source": cap.frame_source if connected else "none",
                 "queue_info": self.queue_info,
                 "maintenance": self.maintenance_info,
             }
+
+    def _eval_frames(
+        self,
+        cap: HeadlessBrowserCaptureMethod,
+        script: str,
+        arg: Any = None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Evaluate ``script`` on every frame, returning results plus frame offsets.
+
+        Falls back to a single top-level ``evaluate_js`` when the capture backend has
+        no ``evaluate_all_frames`` support. The boolean flags whether cross-frame
+        evaluation was actually available.
+        """
+        frames: list[dict[str, Any]] = []
+        all_frames_fn = getattr(cap, "evaluate_all_frames", None)
+        if callable(all_frames_fn):
+            try:
+                try:
+                    raw = all_frames_fn(script, arg)
+                except TypeError:
+                    raw = all_frames_fn(script)
+            except Exception as e:  # pragma: no cover - backend specific
+                logger.debug("evaluate_all_frames failed: %s", e)
+                raw = None
+            else:
+                for item in raw or []:
+                    if not isinstance(item, dict):
+                        continue
+                    offset = item.get("offset") or [0, 0]
+                    try:
+                        ox = float(offset[0])
+                        oy = float(offset[1])
+                    except (TypeError, ValueError, IndexError):
+                        ox = 0.0
+                        oy = 0.0
+                    frames.append({"result": item.get("result"), "offset": [ox, oy]})
+                return frames, True
+
+        try:
+            result = cap.evaluate_js(script, arg)
+        except TypeError:
+            try:
+                result = cap.evaluate_js(script)
+            except Exception as e:  # pragma: no cover - backend specific
+                logger.debug("evaluate_js failed: %s", e)
+                result = None
+        except Exception as e:  # pragma: no cover - backend specific
+            logger.debug("evaluate_js failed: %s", e)
+            result = None
+        frames.append({"result": result, "offset": [0.0, 0.0]})
+        return frames, False
+
+    def _click_text_frames(self, cap: HeadlessBrowserCaptureMethod, candidates: list[str]) -> dict[str, Any] | None:
+        frames, _ = self._eval_frames(cap, _CLICK_TEXT_JS, candidates)
+        for frame in frames:
+            res = frame.get("result")
+            if isinstance(res, dict) and res.get("clicked"):
+                return res
+        return None
+
+    def inspect_login_state(self) -> dict[str, Any]:
+        """Cross-frame login probe with a strict logged-in verdict.
+
+        Page copy such as ``开始游戏`` / ``进入游戏`` / ``云游戏时长`` never implies a
+        login by itself. Login is only accepted when the page is actually streaming
+        or queuing, or when no login dialog/trigger is present and an authenticated
+        profile signal or auth token is observed.
+        """
+        captcha_default = {"active": False, "box": None, "hint": ""}
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            with self._lock:
+                self.logged_in = False
+            return {
+                "logged_in": False,
+                "state": "stopped",
+                "captcha_required": False,
+                "captcha": dict(captcha_default),
+                "sms_countdown": 0,
+                "sms_sent_toast": False,
+                "error_message": "",
+                "login_dialog_visible": False,
+                "login_trigger_visible": False,
+                "user_profile_visible": False,
+                "auth_token_present": False,
+                "text": "",
+                "video_live": False,
+                "in_queue": False,
+                "page_kind": "unknown",
+                "message": "无头浏览器未启动",
+            }
+
+        frames, used_all_frames = self._eval_frames(cap, _INSPECT_LOGIN_JS)
+
+        text_parts: list[str] = []
+        login_dialog_visible = False
+        login_trigger_visible = False
+        user_profile_visible = False
+        captcha_active = False
+        captcha_hint = ""
+        captcha_box: dict[str, float] | None = None
+        captcha_area = 0.0
+        sms_countdown = 0
+        sms_sent_toast = False
+        error_message = ""
+
+        for frame in frames:
+            res = frame.get("result")
+            if not isinstance(res, dict):
+                continue
+            frame_text = res.get("text") or ""
+            if isinstance(frame_text, str) and frame_text:
+                text_parts.append(frame_text)
+            login_dialog_visible = login_dialog_visible or bool(res.get("login_dialog_visible"))
+            login_trigger_visible = login_trigger_visible or bool(res.get("login_trigger_visible"))
+            user_profile_visible = user_profile_visible or bool(res.get("user_profile_visible"))
+            captcha_active = captcha_active or bool(res.get("captcha_active"))
+            if not captcha_hint:
+                hint = res.get("captcha_hint") or ""
+                if isinstance(hint, str) and hint.strip():
+                    captcha_hint = hint.strip()[:100]
+            try:
+                countdown = int(res.get("sms_countdown") or 0)
+            except (TypeError, ValueError):
+                countdown = 0
+            sms_countdown = max(sms_countdown, countdown)
+            sms_sent_toast = sms_sent_toast or bool(res.get("sms_sent_toast"))
+            if not error_message:
+                err = res.get("error_message") or ""
+                if isinstance(err, str) and err.strip():
+                    error_message = err.strip()[:100]
+            box = res.get("captcha_box")
+            if isinstance(box, dict):
+                try:
+                    bx = float(box.get("x", 0.0))
+                    by = float(box.get("y", 0.0))
+                    bw = float(box.get("width", 0.0))
+                    bh = float(box.get("height", 0.0))
+                except (TypeError, ValueError):
+                    bw = bh = 0.0
+                    bx = by = 0.0
+                if bw > 0 and bh > 0:
+                    offset = frame.get("offset") or [0.0, 0.0]
+                    bx += float(offset[0])
+                    by += float(offset[1])
+                    area = bw * bh
+                    if captcha_box is None or area > captcha_area:
+                        captcha_area = area
+                        captcha_box = {"x": bx, "y": by, "width": bw, "height": bh}
+
+        if not used_all_frames and not "".join(text_parts).strip():
+            visible_fn = getattr(cap, "get_visible_text", None)
+            if callable(visible_fn):
+                try:
+                    visible = visible_fn() or ""
+                except Exception as e:  # pragma: no cover - backend specific
+                    logger.debug("get_visible_text failed: %s", e)
+                    visible = ""
+                if isinstance(visible, str) and visible:
+                    text_parts.append(visible)
+
+        merged_text = "\n".join(text_parts)
+
+        auth_token_present = False
+        signals_fn = getattr(cap, "get_auth_signals", None)
+        if callable(signals_fn):
+            try:
+                signals = signals_fn() or {}
+            except Exception as e:  # pragma: no cover - backend specific
+                logger.debug("get_auth_signals failed: %s", e)
+                signals = {}
+            if isinstance(signals, dict):
+                auth_token_present = bool(
+                    signals.get("has_token")
+                    or signals.get("token_present")
+                    or signals.get("authenticated")
+                )
+
+        video_live = False
+        video_fn = getattr(cap, "has_live_webrtc_video", None)
+        if callable(video_fn):
+            try:
+                video_live = bool(video_fn())
+            except Exception as e:  # pragma: no cover - backend specific
+                logger.debug("has_live_webrtc_video failed: %s", e)
+                video_live = False
+
+        page_kind = self._classify_page_text(merged_text)
+        in_queue = page_kind == "in_queue"
+
+        if video_live or in_queue:
+            logged_in = True
+        else:
+            logged_in = (
+                not login_dialog_visible
+                and not login_trigger_visible
+                and (user_profile_visible or auth_token_present)
+            )
+
+        with self._lock:
+            self.logged_in = bool(logged_in)
+            current_state = self.state
+
+        if video_live:
+            computed_state = "in_game"
+        elif in_queue:
+            computed_state = "in_queue"
+        elif logged_in:
+            computed_state = "logged_in_lobby"
+        elif current_state in ("maintenance", "disconnected"):
+            computed_state = current_state
+        elif page_kind == "disconnected":
+            computed_state = "disconnected"
+        else:
+            computed_state = "need_login"
+
+        return {
+            "logged_in": bool(logged_in),
+            "state": computed_state,
+            "captcha_required": captcha_active,
+            "captcha": {
+                "active": bool(captcha_active),
+                "box": captcha_box,
+                "hint": captcha_hint,
+            },
+            "sms_countdown": int(sms_countdown),
+            "sms_sent_toast": bool(sms_sent_toast),
+            "error_message": error_message,
+            "login_dialog_visible": bool(login_dialog_visible),
+            "login_trigger_visible": bool(login_trigger_visible),
+            "user_profile_visible": bool(user_profile_visible),
+            "auth_token_present": bool(auth_token_present),
+            "text": merged_text,
+            "video_live": bool(video_live),
+            "in_queue": bool(in_queue),
+            "page_kind": page_kind,
+        }
 
     def inspect_state(self, *, check_maintenance: bool = True) -> dict[str, Any]:
         """Inspect live browser DOM/video state and update internal state machine."""
@@ -245,6 +837,7 @@ class KuroCloudManager:
             with self._lock:
                 if self.state != "maintenance":
                     self.state = "stopped"
+                self.logged_in = False
             return self.get_status()
 
         if check_maintenance:
@@ -254,18 +847,30 @@ class KuroCloudManager:
                     self.state = "maintenance"
                 return self.get_status()
 
-        if cap.has_live_webrtc_video():
-            with self._lock:
-                self.state = "in_game"
-                self.queue_info = ""
-            return self.get_status()
+        st = self.inspect_login_state()
+        if st["video_live"]:
+            new_state = "in_game"
+            queue_excerpt = ""
+        elif st["in_queue"]:
+            new_state = "in_queue"
+            queue_excerpt = self._extract_queue_info(st.get("text", ""))
+        elif st["logged_in"]:
+            new_state = "logged_in_lobby"
+            queue_excerpt = ""
+        elif st["page_kind"] == "disconnected":
+            new_state = "disconnected"
+            queue_excerpt = ""
+        else:
+            new_state = "need_login"
+            queue_excerpt = ""
 
-        text = cap.get_visible_text()
-        state = self._classify_page_text(text)
-        queue_excerpt = self._extract_queue_info(text) if state == "in_queue" else ""
         with self._lock:
-            self.state = state
-            self.queue_info = queue_excerpt
+            if new_state == "need_login" and self.state in ("maintenance", "disconnected"):
+                pass
+            else:
+                self.state = new_state
+                self.queue_info = queue_excerpt
+            self.logged_in = bool(st["logged_in"])
         return self.get_status()
 
     @staticmethod
@@ -405,77 +1010,676 @@ class KuroCloudManager:
 
     # ── Phone + SMS login helpers ──
 
-    def sms_send_code(self, phone: str) -> dict[str, Any]:
-        """Fill phone number, tick agreement, and request an SMS verification code."""
+    @staticmethod
+    def _login_result(ok: bool, logged_in: bool, stage: str, message: str, **extra: Any) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "ok": bool(ok),
+            "logged_in": bool(logged_in),
+            "stage": stage,
+            "message": message,
+        }
+        result.update(extra)
+        return result
+
+    @staticmethod
+    def _captcha_info(state: dict[str, Any]) -> dict[str, Any]:
+        raw = state.get("captcha")
+        if not isinstance(raw, dict):
+            raw = {}
+        hint = raw.get("hint") or ""
+        return {
+            "active": bool(raw.get("active")),
+            "box": raw.get("box"),
+            "hint": str(hint)[:100],
+        }
+
+    @staticmethod
+    def _mask_phone(phone: str) -> str:
+        if len(phone) >= 7:
+            return phone[:3] + "****" + phone[-4:]
+        if len(phone) >= 3:
+            return phone[:1] + "****" + phone[-1:]
+        return "****"
+
+    def _login_stopped(self, stage: str, message: str) -> dict[str, Any]:
+        return self._login_result(
+            False,
+            False,
+            stage,
+            message,
+            state="stopped",
+            captcha_required=False,
+            captcha={"active": False, "box": None, "hint": ""},
+            sms_countdown=0,
+            error_message="",
+            login_dialog_visible=False,
+        )
+
+    def login_status(self) -> dict[str, Any]:
+        """Return the current cross-frame login state without changing the page."""
         cap = self._capture()
         if cap is None or not cap.connected():
-            return {"ok": False, "stage": "browser_not_running", "message": "无头浏览器未启动，请先启动浏览器"}
+            with self._lock:
+                self.logged_in = False
+            return {
+                "ok": True,
+                "connected": False,
+                "logged_in": False,
+                "stage": "browser_not_running",
+                "state": "stopped",
+                "captcha_required": False,
+                "captcha": {"active": False, "box": None, "hint": ""},
+                "sms_countdown": 0,
+                "error_message": "",
+                "login_dialog_visible": False,
+                "message": "无头浏览器未启动",
+            }
 
-        phone_clean = re.sub(r"\s+", "", (phone or ""))
-        if not re.fullmatch(r"\d{6,15}", phone_clean):
-            return {"ok": False, "stage": "invalid_phone", "message": "手机号格式不正确"}
+        st = self.inspect_login_state()
+        if st["logged_in"]:
+            stage = "logged_in"
+            message = "当前已处于登录状态"
+        elif st["captcha_required"]:
+            stage = "captcha_required"
+            message = "检测到人机验证，请人工完成验证后继续"
+        elif st["login_dialog_visible"]:
+            stage = "login_dialog_open"
+            message = "登录窗口已打开，请输入手机号"
+        else:
+            stage = "need_login"
+            message = "当前未登录，请拉起登录窗口"
+
+        result = dict(st)
+        result.update(
+            self._login_result(
+                True,
+                bool(st["logged_in"]),
+                stage,
+                message,
+                state=st["state"],
+                captcha_required=bool(st["captcha_required"]),
+                captcha=self._captcha_info(st),
+                sms_countdown=int(st["sms_countdown"]),
+                error_message=st["error_message"],
+                login_dialog_visible=bool(st["login_dialog_visible"]),
+            )
+        )
+        return result
+
+    def login_open(self, *, timeout: float = 5.0, poll_interval: float = 0.4) -> dict[str, Any]:
+        """Open the phone/SMS login dialog by clicking a visible login entry."""
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
 
         maint = self.check_web_maintenance(confirm=False)
         if maint:
             raise ServerMaintenanceError("检测到云游戏服务器正在维护", detail=maint)
 
-        # Open login dialog first if the landing page has a top-level "登录" button
-        cap.evaluate_js(_CLICK_TEXT_JS, ["手机号登录", "立即登录", "登录"])
-        time.sleep(0.5)
+        st = self.inspect_login_state()
+        if st["logged_in"]:
+            return self._login_result(
+                True,
+                True,
+                "already_logged_in",
+                "当前已处于登录状态",
+                state=st["state"],
+            )
+        if st["login_dialog_visible"]:
+            return self._login_result(
+                True,
+                False,
+                "login_dialog_open",
+                "登录窗口已打开，请输入手机号",
+                state=st["state"],
+                captcha_required=bool(st["captcha_required"]),
+                captcha=self._captcha_info(st),
+                sms_countdown=int(st["sms_countdown"]),
+                error_message=st["error_message"],
+                login_dialog_visible=True,
+            )
 
-        res = cap.evaluate_js(_SMS_SEND_JS, phone_clean) or {
-            "ok": False,
-            "stage": "eval_failed",
-            "message": "页面脚本执行失败",
-        }
-        time.sleep(1.2)
-        if res.get("ok") and cap.evaluate_js(_DETECT_CAPTCHA_JS):
-            res["stage"] = "captcha_required"
-            res["captcha_required"] = True
-            res["message"] = "已点击获取验证码并触发图形/滑块验证，请在左侧实时画面中手动完成验证后输入短信验证码"
-        return res
+        self._click_text_frames(cap, ["手机号登录", "立即登录", "登录/注册", "登录", "开始游戏", "进入游戏"])
 
-    def sms_verify_code(self, code: str, account_tag: str = "default") -> dict[str, Any]:
-        """Fill received SMS verification code and submit login."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            st = self.inspect_login_state()
+            if st["login_dialog_visible"]:
+                return self._login_result(
+                    True,
+                    False,
+                    "login_dialog_open",
+                    "已拉起登录窗口，请输入手机号",
+                    state=st["state"],
+                    captcha_required=bool(st["captcha_required"]),
+                    captcha=self._captcha_info(st),
+                    sms_countdown=int(st["sms_countdown"]),
+                    error_message=st["error_message"],
+                    login_dialog_visible=True,
+                )
+            if st["logged_in"]:
+                return self._login_result(
+                    True,
+                    True,
+                    "already_logged_in",
+                    "检测到已登录",
+                    state=st["state"],
+                )
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(max(0.05, float(poll_interval)))
+
+        return self._login_result(
+            False,
+            False,
+            "login_dialog_not_found",
+            "未检测到登录弹窗，请查看左侧实时画面手动点击登录",
+            state=st["state"],
+        )
+
+    def login_input_phone(self, phone: str, *, agree: bool = True) -> dict[str, Any]:
+        """Fill the visible phone input across frames, ticking agreement if requested."""
         cap = self._capture()
         if cap is None or not cap.connected():
-            return {"ok": False, "stage": "browser_not_running", "message": "无头浏览器未启动"}
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
+
+        maint = self.check_web_maintenance(confirm=False)
+        if maint:
+            raise ServerMaintenanceError("检测到云游戏服务器正在维护", detail=maint)
+
+        phone_clean = re.sub(r"\s+", "", (phone or ""))
+        if not re.fullmatch(r"\d{6,15}", phone_clean):
+            return self._login_result(False, False, "invalid_phone", "手机号格式不正确", state=self.state)
+
+        frames, _ = self._eval_frames(cap, _FILL_PHONE_JS, {"phone": phone_clean, "agree": bool(agree)})
+        filled = any(
+            isinstance(frame.get("result"), dict) and frame["result"].get("ok")
+            for frame in frames
+        )
+        if not filled:
+            return self._login_result(
+                False,
+                False,
+                "phone_input_not_found",
+                "未找到手机号输入框，请先拉起登录窗口",
+                state=self.state,
+            )
+
+        return self._login_result(
+            True,
+            False,
+            "phone_filled",
+            "已填入手机号",
+            state=self.state,
+            phone_masked=self._mask_phone(phone_clean),
+            agreed=bool(agree),
+        )
+
+    def login_send_code(self, *, timeout: float = 4.0, poll_interval: float = 0.4) -> dict[str, Any]:
+        """Click the SMS send button and wait for a real countdown/CAPTCHA/error signal."""
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
+
+        maint = self.check_web_maintenance(confirm=False)
+        if maint:
+            raise ServerMaintenanceError("检测到云游戏服务器正在维护", detail=maint)
+
+        frames, _ = self._eval_frames(cap, _CLICK_SEND_CODE_JS)
+        clicked = any(
+            isinstance(frame.get("result"), dict) and frame["result"].get("clicked")
+            for frame in frames
+        )
+        if not clicked:
+            return self._login_result(
+                False,
+                False,
+                "send_button_not_found",
+                "未找到获取验证码按钮，请查看实时画面手动点击",
+                state=self.state,
+                captcha_required=False,
+            )
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            st = self.inspect_login_state()
+            if st["captcha_required"]:
+                return self._login_result(
+                    True,
+                    False,
+                    "captcha_required",
+                    "已触发人机验证，请获取验证码图片并在人工完成拖拽/点选后继续",
+                    state=st["state"],
+                    captcha_required=True,
+                    captcha=self._captcha_info(st),
+                    sms_countdown=int(st["sms_countdown"]),
+                    error_message=st["error_message"],
+                )
+            if int(st["sms_countdown"]) > 0 or st.get("sms_sent_toast"):
+                return self._login_result(
+                    True,
+                    False,
+                    "code_sent",
+                    "短信验证码已发送，请查收并输入验证码",
+                    state=st["state"],
+                    captcha_required=False,
+                    sms_countdown=int(st["sms_countdown"]),
+                )
+            if st["error_message"]:
+                return self._login_result(
+                    False,
+                    False,
+                    "send_failed",
+                    f"获取验证码失败：{st['error_message']}",
+                    state=st["state"],
+                    captcha_required=False,
+                    error_message=st["error_message"],
+                )
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(max(0.05, float(poll_interval)))
+
+        return self._login_result(
+            False,
+            False,
+            "send_unconfirmed",
+            "已点击获取验证码，但未检测到倒计时或人机验证弹窗，请查看实时画面确认",
+            state=st["state"],
+            captcha_required=False,
+        )
+
+    def login_get_captcha(self) -> dict[str, Any]:
+        """Report whether a human verification challenge is currently visible."""
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return self._login_result(
+                True,
+                False,
+                "browser_not_running",
+                "无头浏览器未启动",
+                connected=False,
+                state="stopped",
+                captcha_required=False,
+                captcha={"active": False, "box": None, "hint": ""},
+                sms_countdown=0,
+                error_message="",
+                login_dialog_visible=False,
+            )
+        st = self.inspect_login_state()
+        cap_info = self._captcha_info(st)
+        active = bool(cap_info["active"])
+        return self._login_result(
+            True,
+            bool(st["logged_in"]),
+            "captcha_required" if active else "no_captcha",
+            "检测到人机验证，请人工完成验证" if active else "当前未触发人机验证",
+            connected=True,
+            state=st["state"],
+            captcha_required=active,
+            captcha=cap_info,
+            sms_countdown=int(st["sms_countdown"]),
+            error_message=st["error_message"],
+            login_dialog_visible=bool(st["login_dialog_visible"]),
+        )
+
+    def login_get_captcha_image(self) -> bytes | None:
+        """Return a cropped CAPTCHA screenshot for a human, or the full viewport."""
+        st = self.inspect_login_state()
+        cap_info = self._captcha_info(st)
+        if not cap_info["active"]:
+            return None
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return None
+
+        box = cap_info.get("box")
+        if isinstance(box, dict):
+            try:
+                x = float(box.get("x", 0.0))
+                y = float(box.get("y", 0.0))
+                width = float(box.get("width", 0.0))
+                height = float(box.get("height", 0.0))
+            except (TypeError, ValueError):
+                width = height = 0.0
+            clip_fn = getattr(cap, "capture_clip_png", None)
+            if callable(clip_fn) and width > 0 and height > 0:
+                try:
+                    png = clip_fn(x, y, width, height)
+                except Exception as e:  # pragma: no cover - backend specific
+                    logger.debug("capture_clip_png failed: %s", e)
+                    png = None
+                if png:
+                    return png
+
+        fallback_fn = getattr(cap, "capture_png", None)
+        if callable(fallback_fn):
+            try:
+                return fallback_fn()
+            except Exception as e:  # pragma: no cover - backend specific
+                logger.debug("capture_png failed: %s", e)
+                return None
+        return None
+
+    def login_interact_captcha(
+        self,
+        action: str,
+        params: dict[str, Any] | None = None,
+        *,
+        wait_after: float = 1.5,
+    ) -> dict[str, Any]:
+        """Forward a human CAPTCHA drag/click/refresh action, then re-check state.
+
+        This method deliberately never solves, guesses, or automates a challenge.
+        """
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
+
+        action_clean = str(action or "").strip().lower()
+        values = params if isinstance(params, dict) else {}
+        st = self.inspect_login_state()
+        cap_info = self._captcha_info(st)
+        relative = bool(values.get("relative_to_box"))
+        box = cap_info.get("box") if isinstance(cap_info.get("box"), dict) else None
+        base_x = 0.0
+        base_y = 0.0
+        if relative and box:
+            try:
+                base_x = float(box.get("x", 0.0))
+                base_y = float(box.get("y", 0.0))
+            except (TypeError, ValueError):
+                base_x = 0.0
+                base_y = 0.0
+
+        def _number(key: str, default: float | None = None) -> float:
+            raw = values.get(key, default)
+            if raw is None:
+                raise ValueError(key)
+            return float(raw)
+
+        try:
+            if action_clean == "drag":
+                x1 = _number("x1") + base_x
+                y1 = _number("y1") + base_y
+                x2 = _number("x2") + base_x
+                y2 = _number("y2") + base_y
+                duration_ms = int(float(values.get("duration_ms", 350) or 350))
+                steps = int(float(values.get("steps", 16) or 16))
+                drag_fn = getattr(cap, "remote_drag", None)
+                if not callable(drag_fn):
+                    return self._login_result(
+                        False, bool(st["logged_in"]), "action_unavailable", "当前浏览器不支持拖拽操作"
+                    )
+                try:
+                    acted = drag_fn(x1, y1, x2, y2, duration_ms=duration_ms, steps=steps)
+                except TypeError:
+                    acted = drag_fn(x1, y1, x2, y2)
+                if acted is False:
+                    return self._login_result(
+                        False, bool(st["logged_in"]), "action_failed", "拖拽操作未执行成功"
+                    )
+            elif action_clean == "clicks":
+                points = values.get("points")
+                if not isinstance(points, (list, tuple)) or not points:
+                    return self._login_result(
+                        False, bool(st["logged_in"]), "invalid_params", "clicks 操作需要非空 points 列表"
+                    )
+                click_fn = getattr(cap, "remote_click", None)
+                if not callable(click_fn):
+                    return self._login_result(
+                        False, bool(st["logged_in"]), "action_unavailable", "当前浏览器不支持点击操作"
+                    )
+                parsed: list[tuple[float, float]] = []
+                for point in points:
+                    if isinstance(point, dict):
+                        px = float(point.get("x"))
+                        py = float(point.get("y"))
+                    elif isinstance(point, (list, tuple)) and len(point) >= 2:
+                        px = float(point[0])
+                        py = float(point[1])
+                    else:
+                        raise ValueError("point")
+                    parsed.append((px + base_x, py + base_y))
+                for index, (px, py) in enumerate(parsed):
+                    acted = click_fn(px, py)
+                    if acted is False:
+                        return self._login_result(
+                            False, bool(st["logged_in"]), "action_failed", "点击操作未执行成功"
+                        )
+                    if index < len(parsed) - 1:
+                        time.sleep(0.15)
+            elif action_clean == "refresh":
+                frames, _ = self._eval_frames(cap, _CLICK_CAPTCHA_REFRESH_JS)
+                refreshed = any(
+                    isinstance(frame.get("result"), dict) and frame["result"].get("clicked")
+                    for frame in frames
+                )
+                if not refreshed:
+                    return self._login_result(
+                        False,
+                        bool(st["logged_in"]),
+                        "refresh_button_not_found",
+                        "未找到人机验证刷新按钮，请查看实时画面手动刷新",
+                        captcha_required=bool(st["captcha_required"]),
+                        captcha=cap_info,
+                    )
+            else:
+                return self._login_result(
+                    False,
+                    bool(st["logged_in"]),
+                    "invalid_action",
+                    "不支持的人机验证操作，仅支持 drag/clicks/refresh",
+                )
+        except (TypeError, ValueError):
+            return self._login_result(
+                False,
+                bool(st["logged_in"]),
+                "invalid_params",
+                "人机验证操作参数无效",
+                captcha_required=bool(st["captcha_required"]),
+                captcha=cap_info,
+            )
+
+        time.sleep(max(0.0, float(wait_after)))
+        st = self.inspect_login_state()
+        cap_info = self._captcha_info(st)
+
+        if action_clean == "refresh":
+            return self._login_result(
+                True,
+                bool(st["logged_in"]),
+                "captcha_refreshed",
+                "已刷新人机验证，请重新查看验证图或实时画面",
+                state=st["state"],
+                captcha_required=bool(cap_info["active"]),
+                captcha=cap_info,
+                sms_countdown=int(st["sms_countdown"]),
+                error_message=st["error_message"],
+            )
+
+        if cap_info["active"]:
+            return self._login_result(
+                False,
+                bool(st["logged_in"]),
+                "captcha_still_required",
+                "人机验证仍在进行中，请人工完成验证后继续",
+                state=st["state"],
+                captcha_required=True,
+                captcha=cap_info,
+                sms_countdown=int(st["sms_countdown"]),
+                error_message=st["error_message"],
+            )
+        if int(st["sms_countdown"]) > 0 or st.get("sms_sent_toast"):
+            return self._login_result(
+                True,
+                bool(st["logged_in"]),
+                "captcha_passed_code_sent",
+                "人机验证已通过，短信验证码已发送",
+                state=st["state"],
+                captcha_required=False,
+                captcha=cap_info,
+                sms_countdown=int(st["sms_countdown"]),
+                error_message=st["error_message"],
+            )
+        if st["error_message"]:
+            return self._login_result(
+                False,
+                bool(st["logged_in"]),
+                "captcha_error",
+                f"人机验证后出现错误：{st['error_message']}",
+                state=st["state"],
+                captcha_required=False,
+                captcha=cap_info,
+                error_message=st["error_message"],
+            )
+        return self._login_result(
+            True,
+            bool(st["logged_in"]),
+            "captcha_passed",
+            "人机验证已通过，请继续获取或输入短信验证码",
+            state=st["state"],
+            captcha_required=False,
+            captcha=cap_info,
+            error_message=st["error_message"],
+        )
+
+    def login_input_code(self, code: str) -> dict[str, Any]:
+        """Fill the visible SMS verification-code input across frames."""
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
 
         code_clean = re.sub(r"\s+", "", (code or ""))
         if not re.fullmatch(r"\d{4,8}", code_clean):
-            return {"ok": False, "stage": "invalid_code", "message": "验证码格式不正确"}
+            return self._login_result(False, False, "invalid_code", "验证码格式不正确（需4~8位数字）", state=self.state)
 
-        res = cap.evaluate_js(_SMS_VERIFY_JS, code_clean) or {
-            "ok": False,
-            "stage": "eval_failed",
-            "message": "页面脚本执行失败",
-        }
-        if not res.get("ok"):
-            return res
+        frames, _ = self._eval_frames(cap, _FILL_CODE_JS, code_clean)
+        filled = any(
+            isinstance(frame.get("result"), dict) and frame["result"].get("ok")
+            for frame in frames
+        )
+        if not filled:
+            return self._login_result(
+                False,
+                False,
+                "code_input_not_found",
+                "未找到验证码输入框，请查看实时画面手动输入",
+                state=self.state,
+            )
+        return self._login_result(True, False, "code_filled", "已填入验证码", state=self.state)
 
-        # Wait briefly for login transition
-        for _ in range(10):
-            time.sleep(1.0)
-            st = self.inspect_state(check_maintenance=True)
-            if st["state"] == "maintenance":
-                raise ServerMaintenanceError(
-                    "检测到云游戏服务器正在维护",
-                    detail=(st.get("maintenance") or {}).get("detail", ""),
+    def login_submit(
+        self,
+        account_tag: str = "default",
+        *,
+        timeout: float = 15.0,
+        poll_interval: float = 0.5,
+    ) -> dict[str, Any]:
+        """Tick agreement, submit login, and strictly wait for a logged-in state."""
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
+
+        maint = self.check_web_maintenance(confirm=False)
+        if maint:
+            raise ServerMaintenanceError("检测到云游戏服务器正在维护", detail=maint)
+
+        frames, _ = self._eval_frames(cap, _CLICK_LOGIN_SUBMIT_JS, {"agree": True})
+        clicked = any(
+            isinstance(frame.get("result"), dict)
+            and (frame["result"].get("clicked") or frame["result"].get("ok"))
+            for frame in frames
+        )
+        if not clicked:
+            return self._login_result(
+                False,
+                False,
+                "login_button_not_found",
+                "未找到登录按钮，请查看实时画面手动提交登录",
+                state=self.state,
+            )
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        st = self.inspect_login_state()
+        while True:
+            maint = self.check_web_maintenance(confirm=False)
+            if maint:
+                raise ServerMaintenanceError("检测到云游戏服务器正在维护", detail=maint)
+
+            st = self.inspect_login_state()
+            if st["captcha_required"]:
+                return self._login_result(
+                    False,
+                    False,
+                    "captcha_required",
+                    "提交登录时触发人机验证，请手动完成验证后重试",
+                    state=st["state"],
+                    captcha_required=True,
+                    captcha=self._captcha_info(st),
+                    error_message=st["error_message"],
                 )
-            if st["state"] in ("logged_in_lobby", "in_queue", "in_game"):
+            if st["error_message"]:
+                return self._login_result(
+                    False,
+                    False,
+                    "login_failed",
+                    f"登录失败：{st['error_message']}",
+                    state=st["state"],
+                    error_message=st["error_message"],
+                )
+            if st["logged_in"]:
                 self.save_session_backup(account_tag)
-                return {
-                    "ok": True,
-                    "stage": "logged_in",
-                    "state": st["state"],
-                    "message": "手机号验证码登录成功，登录态已持久化保存",
-                }
-        return {
-            "ok": True,
-            "stage": "submitted_pending",
-            "state": self.state,
-            "message": "已提交验证码，请查看左侧实时画面确认登录结果",
-        }
+                with self._lock:
+                    self.logged_in = True
+                    if self.state not in ("maintenance", "disconnected"):
+                        self.state = st["state"]
+                return self._login_result(
+                    True,
+                    True,
+                    "logged_in",
+                    "登录成功，登录态已持久化保存",
+                    state=self.state,
+                )
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(max(0.05, float(poll_interval)))
+
+        return self._login_result(
+            False,
+            False,
+            "login_timeout",
+            "提交登录后未确认登录成功（超时），请检查验证码或查看实时画面",
+            state=self.state,
+            captcha_required=bool(st.get("captcha_required")),
+            captcha=self._captcha_info(st),
+            sms_countdown=int(st.get("sms_countdown", 0)),
+            error_message=st.get("error_message", ""),
+            login_dialog_visible=bool(st.get("login_dialog_visible")),
+        )
+
+    def sms_send_code(self, phone: str) -> dict[str, Any]:
+        """Backward-compatible wrapper: open login, fill phone, request SMS code."""
+        opened = self.login_open()
+        if opened.get("ok") and opened.get("logged_in"):
+            return opened
+        filled = self.login_input_phone(phone)
+        if not filled.get("ok"):
+            return filled
+        return self.login_send_code()
+
+    def sms_verify_code(
+        self,
+        code: str,
+        account_tag: str = "default",
+        *,
+        timeout: float = 15.0,
+        poll_interval: float = 0.5,
+    ) -> dict[str, Any]:
+        """Backward-compatible wrapper: fill code then submit login."""
+        filled = self.login_input_code(code)
+        if not filled.get("ok"):
+            return filled
+        return self.login_submit(account_tag=account_tag, timeout=timeout, poll_interval=poll_interval)
 
     def save_session_backup(self, account_tag: str = "default") -> str | None:
         """Persist encrypted Playwright storage_state snapshot as an extra backup."""
@@ -532,9 +1736,9 @@ class KuroCloudManager:
             return {"ok": True, "state": "in_game", "message": "已在云游戏画面中"}
 
         # Dismiss optional announcement / guide popups and click Start Game
-        cap.evaluate_js(_CLICK_TEXT_JS, ["我知道了", "下次再说", "关闭", "同意并继续"])
+        self._click_text_frames(cap, ["我知道了", "下次再说", "关闭", "同意并继续"])
         time.sleep(0.5)
-        clicked = cap.evaluate_js(_CLICK_TEXT_JS, ["进入游戏", "开始游戏", "立即畅玩", "启动游戏"])
+        clicked = self._click_text_frames(cap, ["进入游戏", "开始游戏", "立即畅玩", "启动游戏"])
         if clicked and clicked.get("clicked"):
             logger.info("Clicked cloud lobby button: %s", clicked.get("text"))
             self.save_session_backup(account_tag)
@@ -564,7 +1768,7 @@ class KuroCloudManager:
                 last_queue_log = st["queue_info"]
                 logger.info("Cloud queue status: %s", last_queue_log)
             elif st["state"] == "logged_in_lobby":
-                cap.evaluate_js(_CLICK_TEXT_JS, ["进入游戏", "开始游戏", "立即畅玩", "启动游戏"])
+                self._click_text_frames(cap, ["进入游戏", "开始游戏", "立即畅玩", "启动游戏"])
 
             time.sleep(3.0)
 

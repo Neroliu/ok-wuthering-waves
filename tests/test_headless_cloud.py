@@ -62,6 +62,8 @@ class _FakeCapture:
         self.closed = False
         self.actions: list[tuple[str, Any]] = []
         self.eval_responses: list[Any] = []
+        self.frame_handler: Any = None
+        self.auth_signals: dict[str, Any] = {"has_token": False, "cookie_keys": [], "storage_keys": []}
         self._url = DEFAULT_CLOUD_URL
 
     def connected(self) -> bool:
@@ -84,17 +86,35 @@ class _FakeCapture:
         # Minimal valid 1x1 PNG header bytes for testing file write
         return b"\x89PNG\r\n\x1a\nfake-png-bytes"
 
+    def capture_clip_png(self, x: float, y: float, width: float, height: float) -> bytes:
+        self.actions.append(("clip_png", (x, y, width, height)))
+        return b"\x89PNG\r\n\x1a\nfake-clip-png"
+
     def capture_jpeg(self, quality: int = 75, width: int | None = None) -> bytes:
         return b"\xff\xd8\xff\xe0fake-jpeg-bytes"
 
     def export_storage_state(self) -> dict[str, Any]:
         return {"cookies": [{"name": "sid", "value": "abc"}], "origins": []}
 
+    def get_auth_signals(self) -> dict[str, Any]:
+        return dict(self.auth_signals)
+
     def evaluate_js(self, script: str, arg: Any = None) -> Any:
         self.actions.append(("eval", arg))
         if self.eval_responses:
             return self.eval_responses.pop(0)
         return None
+
+    def evaluate_all_frames(self, script: str, arg: Any = None) -> list[dict[str, Any]]:
+        self.actions.append(("eval_frames", arg))
+        if callable(self.frame_handler):
+            return self.frame_handler(script, arg)
+        if self.eval_responses:
+            val = self.eval_responses.pop(0)
+            if isinstance(val, list):
+                return val
+            return [{"url": self._url, "is_main": True, "offset": [0.0, 0.0], "result": val}]
+        return [{"url": self._url, "is_main": True, "offset": [0.0, 0.0], "result": {"text": self._visible_text}}]
 
     def remote_click(self, x: float, y: float, button: str = "left", delay_ms: int = 30) -> bool:
         self.actions.append(("click", (x, y, button)))
@@ -347,14 +367,50 @@ class TestKuroCloudAndMaintenance(unittest.TestCase):
             self.assertIsNotNone(hit)
 
     def test_sms_login_and_captcha_detection(self):
+        from plugins.headless_cloud import kuro_cloud as kc
+
         with tempfile.TemporaryDirectory() as td:
-            cap = _FakeCapture(visible_text="手机号登录 获取验证码")
-            # 1st eval: click login entry, 2nd: sms send ok, 3rd: captcha detected
-            cap.eval_responses = [
-                {"clicked": True, "text": "登录"},
-                {"ok": True, "stage": "code_requested", "message": "已发送"},
-                True,
-            ]
+            state = {
+                "dialog": False,
+                "captcha": False,
+                "countdown": 0,
+                "logged_in": False,
+                "error": "",
+            }
+            cap = _FakeCapture(visible_text="开始游戏 登录")
+
+            def _handler(script: str, arg: Any = None):
+                if script is kc._INSPECT_LOGIN_JS:
+                    return [
+                        {
+                            "url": DEFAULT_CLOUD_URL,
+                            "is_main": True,
+                            "offset": [0.0, 0.0],
+                            "result": {
+                                "text": cap._visible_text,
+                                "login_dialog_visible": state["dialog"],
+                                "login_trigger_visible": not state["logged_in"],
+                                "user_profile_visible": state["logged_in"],
+                                "captcha_active": state["captcha"],
+                                "captcha_box": {"x": 50, "y": 60, "width": 280, "height": 200} if state["captcha"] else None,
+                                "captcha_hint": "请完成安全验证" if state["captcha"] else "",
+                                "sms_countdown": state["countdown"],
+                                "sms_sent_toast": False,
+                                "error_message": state["error"],
+                            },
+                        }
+                    ]
+                if script is kc._CLICK_TEXT_JS:
+                    state["dialog"] = True
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "登录"}}]
+                if script is kc._FILL_PHONE_JS:
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"ok": True, "stage": "phone_filled"}}]
+                if script is kc._CLICK_SEND_CODE_JS:
+                    state["captcha"] = True
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "获取验证码"}}]
+                return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": None}]
+
+            cap.frame_handler = _handler
             mgr = KuroCloudManager(
                 capture_getter=lambda: cap,
                 settings_getter=lambda: {"maintenance": {"enabled": True}},
@@ -363,8 +419,348 @@ class TestKuroCloudAndMaintenance(unittest.TestCase):
             )
             res = mgr.sms_send_code("13800138000")
             self.assertTrue(res["ok"])
+            self.assertFalse(res["logged_in"])
             self.assertTrue(res.get("captcha_required"))
             self.assertEqual(res["stage"], "captcha_required")
+
+    def test_unauthenticated_landing_page_never_reports_logged_in(self):
+        from plugins.headless_cloud import kuro_cloud as kc
+
+        with tempfile.TemporaryDirectory() as td:
+            # Landing page displays "开始游戏 / 进入游戏 / 云游戏时长" even before logging in
+            cap = _FakeCapture(visible_text="云·鸣潮 开始游戏 进入游戏 云游戏时长")
+
+            def _handler(script: str, arg: Any = None):
+                if script is kc._INSPECT_LOGIN_JS:
+                    return [
+                        {
+                            "url": DEFAULT_CLOUD_URL,
+                            "is_main": True,
+                            "offset": [0.0, 0.0],
+                            "result": {
+                                "text": cap._visible_text,
+                                "login_dialog_visible": False,
+                                "login_trigger_visible": True,
+                                "user_profile_visible": False,
+                                "captcha_active": False,
+                                "captcha_box": None,
+                                "captcha_hint": "",
+                                "sms_countdown": 0,
+                                "sms_sent_toast": False,
+                                "error_message": "",
+                            },
+                        }
+                    ]
+                return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": None}]
+
+            cap.frame_handler = _handler
+            mgr = KuroCloudManager(
+                capture_getter=lambda: cap,
+                settings_getter=lambda: {"maintenance": {"enabled": True}},
+                logs_dir=Path(td),
+                sessions_dir=Path(td) / "sessions",
+            )
+            st = mgr.inspect_login_state()
+            self.assertFalse(st["logged_in"])
+            self.assertEqual(st["state"], "need_login")
+            cloud_st = mgr.inspect_state(check_maintenance=False)
+            self.assertEqual(cloud_st["state"], "need_login")
+            self.assertFalse(cloud_st["logged_in"])
+
+    def test_stepwise_login_http_api_full_flow_and_strict_verification(self):
+        from plugins.headless_cloud import kuro_cloud as kc
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = HeadlessRuntime(
+                settings_path=Path(td) / "headless_cloud.json",
+                configs_dir=Path(td),
+                logs_dir=Path(td) / "logs",
+            )
+            api = HeadlessApiService(rt, access_token="")
+
+            # 0. Browser stopped -> status query returns 200 with logged_in=False; action returns 400
+            st, res = api.handle_json("GET", "/api/cloudgame/login/status")
+            self.assertEqual(st, 200)
+            self.assertTrue(res["success"])
+            self.assertFalse(res["data"]["logged_in"])
+            self.assertEqual(res["data"]["stage"], "browser_not_running")
+
+            st, res = api.handle_json("GET", "/api/cloudgame/login/captcha")
+            self.assertEqual(st, 200)
+            self.assertFalse(res["data"]["captcha_required"])
+            self.assertEqual(res["data"]["stage"], "browser_not_running")
+
+            st, res = api.handle_json("POST", "/api/cloudgame/login/open")
+            self.assertEqual(st, 400)
+            self.assertFalse(res["success"])
+
+            # Attach fake browser simulating Kuro Cloud SPA + iframe CAPTCHA
+            sim = {
+                "dialog": False,
+                "trigger": True,
+                "profile": False,
+                "captcha": False,
+                "countdown": 0,
+                "error": "",
+                "submit_mode": "error",  # 'error' -> 'timeout' -> 'success'
+            }
+            cap = _FakeCapture(visible_text="云·鸣潮 开始游戏 登录")
+
+            def _handler(script: str, arg: Any = None):
+                if script is kc._INSPECT_LOGIN_JS:
+                    frames = [
+                        {
+                            "url": DEFAULT_CLOUD_URL,
+                            "is_main": True,
+                            "offset": [0.0, 0.0],
+                            "result": {
+                                "text": cap._visible_text,
+                                "login_dialog_visible": sim["dialog"],
+                                "login_trigger_visible": sim["trigger"],
+                                "user_profile_visible": sim["profile"],
+                                "captcha_active": False,
+                                "captcha_box": None,
+                                "captcha_hint": "",
+                                "sms_countdown": sim["countdown"],
+                                "sms_sent_toast": False,
+                                "error_message": sim["error"],
+                            },
+                        }
+                    ]
+                    if sim["captcha"]:
+                        frames.append(
+                            {
+                                "url": "https://captcha.example/widget",
+                                "is_main": False,
+                                "offset": [100.0, 50.0],
+                                "result": {
+                                    "text": "请完成安全验证",
+                                    "login_dialog_visible": False,
+                                    "login_trigger_visible": False,
+                                    "user_profile_visible": False,
+                                    "captcha_active": True,
+                                    "captcha_box": {"x": 20.0, "y": 30.0, "width": 300.0, "height": 200.0},
+                                    "captcha_hint": "请完成安全验证",
+                                    "sms_countdown": 0,
+                                    "sms_sent_toast": False,
+                                    "error_message": "",
+                                },
+                            }
+                        )
+                    return frames
+                if script is kc._CLICK_TEXT_JS:
+                    sim["dialog"] = True
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "登录"}}]
+                if script is kc._FILL_PHONE_JS:
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"ok": sim["dialog"], "stage": "phone_filled"}}]
+                if script is kc._CLICK_SEND_CODE_JS:
+                    sim["captcha"] = True
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "获取验证码"}}]
+                if script is kc._CLICK_CAPTCHA_REFRESH_JS:
+                    return [{"url": "https://captcha.example/widget", "is_main": False, "offset": [100.0, 50.0], "result": {"clicked": True, "text": "刷新"}}]
+                if script is kc._FILL_CODE_JS:
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"ok": True, "stage": "code_filled"}}]
+                if script is kc._CLICK_LOGIN_SUBMIT_JS:
+                    if sim["submit_mode"] == "error":
+                        sim["error"] = "验证码错误"
+                    elif sim["submit_mode"] == "timeout":
+                        sim["error"] = ""
+                    elif sim["submit_mode"] == "success":
+                        sim["error"] = ""
+                        sim["dialog"] = False
+                        sim["trigger"] = False
+                        sim["profile"] = True
+                        cap.auth_signals = {"has_token": True, "cookie_keys": ["kuro_token"], "storage_keys": []}
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"ok": True, "clicked": True, "text": "登录"}}]
+                return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": None}]
+
+            cap.frame_handler = _handler
+            rt._browser_capture = cap
+
+            # 1. Open login dialog -> 200, logged_in MUST still be False
+            st, res = api.handle_json("POST", "/api/cloudgame/login/open", body={"timeout": 0.2, "poll_interval": 0.05})
+            self.assertEqual(st, 200)
+            self.assertTrue(res["success"])
+            self.assertFalse(res["data"]["logged_in"])
+            self.assertEqual(res["data"]["stage"], "login_dialog_open")
+
+            # 2. Input phone: invalid -> 400; valid -> 200 & logged_in=False
+            st, res = api.handle_json("POST", "/api/cloudgame/login/phone", body={"phone": "abc"})
+            self.assertEqual(st, 400)
+            self.assertEqual(res["data"]["stage"], "invalid_phone")
+
+            st, res = api.handle_json("POST", "/api/cloudgame/login/phone", body={"phone": "13800138000", "agree": True})
+            self.assertEqual(st, 200)
+            self.assertFalse(res["data"]["logged_in"])
+            self.assertEqual(res["data"]["stage"], "phone_filled")
+            self.assertEqual(res["data"]["phone_masked"], "138****8000")
+
+            # 3. Send SMS code -> triggers iframe CAPTCHA with offset-adjusted box
+            st, res = api.handle_json("POST", "/api/cloudgame/login/code/send", body={"timeout": 0.2, "poll_interval": 0.05})
+            self.assertEqual(st, 200)
+            self.assertFalse(res["data"]["logged_in"])
+            self.assertTrue(res["data"]["captcha_required"])
+            self.assertEqual(res["data"]["stage"], "captcha_required")
+            self.assertEqual(res["data"]["captcha"]["box"], {"x": 120.0, "y": 80.0, "width": 300.0, "height": 200.0})
+
+            # 4. Captcha query + cropped image + refresh + human drag forwarding
+            st, res = api.handle_json("GET", "/api/cloudgame/login/captcha")
+            self.assertEqual(st, 200)
+            self.assertTrue(res["data"]["captcha_required"])
+
+            img_st, img_bytes, media = api.get_captcha_image_bytes()
+            self.assertEqual(img_st, 200)
+            self.assertEqual(media, "image/png")
+            self.assertTrue(img_bytes.startswith(b"\x89PNG"))
+            self.assertIn(("clip_png", (120.0, 80.0, 300.0, 200.0)), cap.actions)
+
+            # Refresh captcha -> 200 with stage="captcha_refreshed" and captcha still active
+            st, res = api.handle_json("POST", "/api/cloudgame/login/captcha/interact", body={"action": "refresh", "wait_after": 0})
+            self.assertEqual(st, 200)
+            self.assertTrue(res["success"])
+            self.assertEqual(res["data"]["stage"], "captcha_refreshed")
+            self.assertTrue(res["data"]["captcha_required"])
+
+            # Clicks when captcha remains active -> 400 captcha_still_required
+            st, res = api.handle_json(
+                "POST",
+                "/api/cloudgame/login/captcha/interact",
+                body={"action": "clicks", "points": [{"x": 10, "y": 20}], "relative_to_box": True, "wait_after": 0},
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(res["data"]["stage"], "captcha_still_required")
+            self.assertIn(("click", (130.0, 100.0, "left")), cap.actions)
+
+            # Human completes slider drag -> captcha clears and SMS countdown starts
+            orig_drag = cap.remote_drag
+
+            def _drag_clears(x1, y1, x2, y2, **kw):
+                orig_drag(x1, y1, x2, y2, **kw)
+                sim["captcha"] = False
+                sim["countdown"] = 58
+                return True
+
+            cap.remote_drag = _drag_clears  # type: ignore[method-assign]
+            st, res = api.handle_json(
+                "POST",
+                "/api/cloudgame/login/captcha/interact",
+                body={"action": "drag", "x1": 10, "y1": 20, "x2": 160, "y2": 20, "relative_to_box": True, "wait_after": 0},
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(res["success"])
+            self.assertFalse(res["data"]["logged_in"])
+            self.assertEqual(res["data"]["stage"], "captcha_passed_code_sent")
+            self.assertEqual(res["data"]["sms_countdown"], 58)
+            self.assertIn(("drag", (130.0, 100.0, 280.0, 100.0)), cap.actions)
+
+            # Captcha image returns 404 once cleared
+            img_st, _, _ = api.get_captcha_image_bytes()
+            self.assertEqual(img_st, 404)
+
+            # 5. Input SMS code
+            st, res = api.handle_json("POST", "/api/cloudgame/login/code/input", body={"code": "12"})
+            self.assertEqual(st, 400)
+            self.assertEqual(res["data"]["stage"], "invalid_code")
+
+            st, res = api.handle_json("POST", "/api/cloudgame/login/code/input", body={"code": "654321"})
+            self.assertEqual(st, 200)
+            self.assertFalse(res["data"]["logged_in"])
+            self.assertEqual(res["data"]["stage"], "code_filled")
+
+            # 6a. Submit with wrong code -> 400, success=False, logged_in=False
+            sim["submit_mode"] = "error"
+            st, res = api.handle_json("POST", "/api/cloudgame/login/submit", body={"timeout": 0.2, "poll_interval": 0.05})
+            self.assertEqual(st, 400)
+            self.assertFalse(res["success"])
+            self.assertFalse(res["data"]["logged_in"])
+            self.assertEqual(res["data"]["stage"], "login_failed")
+
+            # 6b. Submit timeout without confirmed login -> 400, success=False, logged_in=False (NEVER false success!)
+            sim["submit_mode"] = "timeout"
+            st, res = api.handle_json("POST", "/api/cloudgame/login/submit", body={"timeout": 0.1, "poll_interval": 0.05})
+            self.assertEqual(st, 400)
+            self.assertFalse(res["success"])
+            self.assertFalse(res["data"]["logged_in"])
+            self.assertEqual(res["data"]["stage"], "login_timeout")
+
+            # Legacy /api/cloudgame/sms/verify must also fail when not actually logged in
+            st, res = api.handle_json(
+                "POST",
+                "/api/cloudgame/sms/verify",
+                body={"code": "654321", "timeout": 0.1, "poll_interval": 0.05},
+            )
+            self.assertEqual(st, 400)
+            self.assertFalse(res["success"])
+            self.assertFalse(res["data"]["logged_in"])
+            self.assertEqual(res["data"]["stage"], "login_timeout")
+
+            # 6c. Submit with real login confirmed -> 200, success=True, logged_in=True, session backup saved
+            sim["submit_mode"] = "success"
+            st, res = api.handle_json(
+                "POST",
+                "/api/cloudgame/login/submit",
+                body={"account_tag": "acct1", "timeout": 0.3, "poll_interval": 0.05},
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(res["success"])
+            self.assertTrue(res["data"]["logged_in"])
+            self.assertEqual(res["data"]["stage"], "logged_in")
+            self.assertTrue((Path(td) / "cloud_sessions" / "acct1.enc").is_file())
+
+            # Status now reports logged_in=True
+            st, res = api.handle_json("GET", "/api/cloudgame/login/status")
+            self.assertEqual(st, 200)
+            self.assertTrue(res["data"]["logged_in"])
+            self.assertEqual(res["data"]["stage"], "logged_in")
+
+    def test_login_open_and_send_code_failure_cases(self):
+        from plugins.headless_cloud import kuro_cloud as kc
+
+        with tempfile.TemporaryDirectory() as td:
+            cap = _FakeCapture(visible_text="云·鸣潮")
+            cap.frame_handler = lambda script, arg=None: [
+                {
+                    "url": DEFAULT_CLOUD_URL,
+                    "is_main": True,
+                    "offset": [0.0, 0.0],
+                    "result": (
+                        {"clicked": True, "text": "获取验证码"}
+                        if script is kc._CLICK_SEND_CODE_JS
+                        else {
+                            "text": "云·鸣潮",
+                            "login_dialog_visible": False,
+                            "login_trigger_visible": True,
+                            "user_profile_visible": False,
+                            "captcha_active": False,
+                            "captcha_box": None,
+                            "captcha_hint": "",
+                            "sms_countdown": 0,
+                            "sms_sent_toast": False,
+                            "error_message": "",
+                        }
+                    ),
+                }
+            ]
+            mgr = KuroCloudManager(
+                capture_getter=lambda: cap,
+                settings_getter=lambda: {"maintenance": {"enabled": True}},
+                logs_dir=Path(td),
+                sessions_dir=Path(td) / "sessions",
+            )
+            res_open = mgr.login_open(timeout=0.1, poll_interval=0.05)
+            self.assertFalse(res_open["ok"])
+            self.assertFalse(res_open["logged_in"])
+            self.assertEqual(res_open["stage"], "login_dialog_not_found")
+
+            res_send = mgr.login_send_code(timeout=0.1, poll_interval=0.05)
+            self.assertFalse(res_send["ok"])
+            self.assertFalse(res_send["logged_in"])
+            self.assertEqual(res_send["stage"], "send_unconfirmed")
+
+            # Legacy sms_verify_code with fast timeout must return ok=False when not logged in
+            res_verify = mgr.sms_verify_code("123456", timeout=0.1, poll_interval=0.05)
+            self.assertFalse(res_verify["ok"])
+            self.assertFalse(res_verify["logged_in"])
 
     def test_enter_game_raises_on_login_required(self):
         with tempfile.TemporaryDirectory() as td:
