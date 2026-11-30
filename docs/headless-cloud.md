@@ -139,11 +139,11 @@ curl -X POST http://127.0.0.1:5074/api/operator/call \
 BASE=http://127.0.0.1:5074
 TOKEN=change-me
 
-# 1) 拉起登录框（打开云端登录页面并轮询登录态；可选 timeout / poll_interval）
+# 1) 拉起登录框（打开云端登录页面并轮询库洛 H5 SDK iframe #anchor-phone；支持 force=true 强制拉起）
 curl -X POST "$BASE/api/cloudgame/login/open" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"timeout": 5.0, "poll_interval": 0.4}'
+  -d '{"force": false, "timeout": 8.0, "poll_interval": 0.4}'
 
 # 2) 填入手机号并勾选协议（agree 默认为 true）
 curl -X POST "$BASE/api/cloudgame/login/phone" \
@@ -189,10 +189,27 @@ curl -X POST "$BASE/api/cloudgame/login/submit" \
   -H "Content-Type: application/json" \
   -d '{"account_tag": "default", "timeout": 15.0, "poll_interval": 0.5}'
 
-# 7) 随时查询实时登录态（也用于轮询倒计时、阶段与错误信息）
+# 7) 随时查询实时登录态（也用于轮询倒计时、阶段与错误信息；含 has_sdk_token 与 cuid 诊断字段）
 curl -H "Authorization: Bearer $TOKEN" "$BASE/api/cloudgame/login/status"
+
+# 8) 可选进阶：直接注入外部（如用户端极验 v4 + 短信登录获取的）库洛 H5 SDK sdkLoginInfo
+#    自动写入 localStorage["useMcCloudGameAppStore"]（及可选 __KrSDK__），刷新页面并严格校验登录态后持久化
+curl -X POST "$BASE/api/cloudgame/session/inject" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "account_tag": "default",
+    "auto_start": true,
+    "sdk_login_info": {
+      "token": "<sdk_token>",
+      "cuid": "<sdk_cuid>",
+      "phone": "138****0000",
+      "sdk_openid": "<optional_openid>"
+    },
+    "reload": true
+  }'
 ```
 
-`login/status` 返回的 `data` 包含 `logged_in`、`stage`、`state`、`captcha_required`、`captcha`（`active`/`box`/`hint`）、`sms_countdown`、`error_message`、`login_dialog_visible` 等字段。`login/open`、`login/phone`、`login/code/send`、`login/code/input` 等步骤只推进流程，**不会**把未登录状态伪装为成功；只有 `login/submit` 在真实登录成功后才会返回 HTTP 200 与 `logged_in: true`。
+`login/status` 返回的 `data` 包含 `logged_in`、`has_sdk_token`、`cuid`、`h5_sdk_frame_present`、`h5_sdk_phone_visible`、`stage`、`state`、`captcha_required`、`captcha`（`active`/`box`/`hint`）、`sms_countdown`、`error_message`、`login_dialog_visible` 等字段。`login/open`、`login/phone`、`login/code/send`、`login/code/input` 等步骤只推进流程，**不会**把未登录状态伪装为成功；只有 `login/submit` 或 `session/inject` 在确认真实 Pinia `sdkLoginInfo` 登录态生效后才会返回 HTTP 200 与 `logged_in: true`。
 
 完整接口定义可访问 `GET /openapi.json`。

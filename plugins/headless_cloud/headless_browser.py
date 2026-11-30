@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import os
 import re
@@ -892,7 +893,13 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         return result if isinstance(result, bytes) else None
 
     def get_auth_signals(self) -> dict[str, Any]:
-        empty = {"has_token": False, "cookie_keys": [], "storage_keys": []}
+        empty = {
+            "has_token": False,
+            "has_sdk_token": False,
+            "cuid": "",
+            "cookie_keys": [],
+            "storage_keys": [],
+        }
         if not self.connected():
             return empty
 
@@ -900,7 +907,6 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             auth_hints = (
                 "token",
                 "auth",
-                "session",
                 "jwt",
                 "oauth",
                 "uid",
@@ -911,6 +917,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 "kuro_user",
             )
             non_auth_hints = (
+                "mccloudsessionid",
                 "device",
                 "fingerprint",
                 "uuid",
@@ -954,37 +961,289 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                     cookie_keys.append(key)
 
             storage_keys: list[str] = []
+            has_sdk_token = False
+            cuid = ""
             try:
-                keys = await self.page.evaluate(
+                store_info = await self.page.evaluate(
                     """() => {
-                        const out = [];
-                        for (const store of [window.localStorage, window.sessionStorage]) {
-                            try {
-                                if (!store) continue;
-                                for (let i = 0; i < store.length; i++) {
-                                    const key = store.key(i);
-                                    if (key === null) continue;
-                                    const value = store.getItem(key);
-                                    if (value !== null && value !== '') out.push(key);
-                                }
-                            } catch (e) {}
-                        }
+                        const out = { keys: [], has_sdk_token: false, cuid: '' };
+                        try {
+                            const store = window.localStorage;
+                            if (!store) return out;
+                            for (let i = 0; i < store.length; i++) {
+                                const key = store.key(i);
+                                if (key === null) continue;
+                                const value = store.getItem(key);
+                                if (value !== null && value !== '') out.keys.push(key);
+                            }
+                            const raw = store.getItem('useMcCloudGameAppStore');
+                            if (raw) {
+                                try {
+                                    const parsed = JSON.parse(raw);
+                                    const info = parsed && typeof parsed === 'object' ? parsed.sdkLoginInfo : null;
+                                    const tok = info && info.token !== undefined && info.token !== null ? String(info.token).trim() : '';
+                                    const id = info && info.cuid !== undefined && info.cuid !== null ? String(info.cuid).trim() : '';
+                                    if (tok && id) {
+                                        out.has_sdk_token = true;
+                                        out.cuid = id;
+                                    }
+                                } catch (e) {}
+                            }
+                        } catch (e) {}
                         return out;
                     }"""
                 )
             except Exception as e:
-                logger.debug("Reading web storage for auth signals failed: %s", e)
-                keys = []
-            for raw_key in keys or []:
-                key = str(raw_key)
-                if _is_auth_key(key) and key not in storage_keys:
-                    storage_keys.append(key)
+                logger.debug("Reading localStorage for auth signals failed: %s", e)
+                store_info = None
+            if isinstance(store_info, dict):
+                has_sdk_token = bool(store_info.get("has_sdk_token"))
+                cuid = str(store_info.get("cuid") or "")
+                for raw_key in store_info.get("keys") or []:
+                    key = str(raw_key)
+                    if _is_auth_key(key) and key not in storage_keys:
+                        storage_keys.append(key)
 
             return {
-                "has_token": bool(cookie_keys or storage_keys),
+                "has_token": bool(has_sdk_token),
+                "has_sdk_token": bool(has_sdk_token),
+                "cuid": cuid,
                 "cookie_keys": cookie_keys,
                 "storage_keys": storage_keys,
             }
 
         result = self._run_quietly(_act(), timeout=10.0)
         return result if isinstance(result, dict) else dict(empty)
+
+    def _ordered_frames_in_page(self, prefer_url_substr: str | None = "usercenter.kurogames.com/pro/h5_sdk") -> list[Any]:
+        """Return Playwright frames prioritizing ``prefer_url_substr``, then other iframes, then main frame."""
+        if self.page is None:
+            return []
+        main_frame = self.page.main_frame
+        preferred: list[Any] = []
+        others: list[Any] = []
+        needle = (prefer_url_substr or "").lower()
+        for frame in self.page.frames:
+            if frame == main_frame:
+                continue
+            url = str(getattr(frame, "url", "") or "").lower()
+            if needle and needle in url:
+                preferred.append(frame)
+            else:
+                others.append(frame)
+        return preferred + others + [main_frame]
+
+    def has_visible_selector_in_frames(
+        self,
+        selectors: str | list[str],
+        *,
+        prefer_url_substr: str | None = "usercenter.kurogames.com/pro/h5_sdk",
+        timeout_ms: int = 400,
+    ) -> dict[str, Any]:
+        """Check whether any CSS selector is visible across frames (preferring Kuro H5 SDK iframe)."""
+        empty = {"found": False, "selector": "", "frame_url": ""}
+        if not self.connected():
+            return empty
+        sel_list = [selectors] if isinstance(selectors, str) else [str(s) for s in selectors if s]
+        if not sel_list:
+            return empty
+
+        async def _act() -> dict[str, Any]:
+            for frame in self._ordered_frames_in_page(prefer_url_substr):
+                for sel in sel_list:
+                    try:
+                        loc = frame.locator(sel).first
+                        if await loc.count() <= 0:
+                            continue
+                        if await loc.is_visible(timeout=max(100, int(timeout_ms))):
+                            return {"found": True, "selector": sel, "frame_url": str(frame.url)}
+                    except Exception:
+                        continue
+            return dict(empty)
+
+        res = self._run_quietly(_act(), timeout=8.0)
+        return res if isinstance(res, dict) else dict(empty)
+
+    def find_frame_and_fill(
+        self,
+        selectors: str | list[str],
+        value: str,
+        *,
+        prefer_url_substr: str | None = "usercenter.kurogames.com/pro/h5_sdk",
+        timeout_ms: int = 2000,
+    ) -> dict[str, Any]:
+        """Locate a visible input across frames and fill it with Playwright's native ``.fill()``."""
+        empty = {"ok": False, "selector": "", "frame_url": ""}
+        if not self.connected():
+            return empty
+        sel_list = [selectors] if isinstance(selectors, str) else [str(s) for s in selectors if s]
+        if not sel_list:
+            return empty
+
+        async def _act() -> dict[str, Any]:
+            for frame in self._ordered_frames_in_page(prefer_url_substr):
+                for sel in sel_list:
+                    try:
+                        loc = frame.locator(sel).first
+                        if await loc.count() <= 0:
+                            continue
+                        if not await loc.is_visible(timeout=min(500, max(150, int(timeout_ms)))):
+                            continue
+                        await loc.fill(str(value), timeout=max(500, int(timeout_ms)))
+                        return {"ok": True, "selector": sel, "frame_url": str(frame.url)}
+                    except Exception as e:
+                        logger.debug("find_frame_and_fill failed on %s (%s): %s", sel, getattr(frame, "url", ""), e)
+                        continue
+            return dict(empty)
+
+        res = self._run_quietly(_act(), timeout=12.0)
+        return res if isinstance(res, dict) else dict(empty)
+
+    def find_frame_and_click(
+        self,
+        selectors: str | list[str],
+        *,
+        prefer_url_substr: str | None = "usercenter.kurogames.com/pro/h5_sdk",
+        only_if_unchecked: bool = False,
+        timeout_ms: int = 2000,
+    ) -> dict[str, Any]:
+        """Locate a visible element across frames and click it with Playwright's native ``.click()``."""
+        empty = {"ok": False, "clicked": False, "already_checked": False, "selector": "", "frame_url": ""}
+        if not self.connected():
+            return empty
+        sel_list = [selectors] if isinstance(selectors, str) else [str(s) for s in selectors if s]
+        if not sel_list:
+            return empty
+
+        async def _act() -> dict[str, Any]:
+            for frame in self._ordered_frames_in_page(prefer_url_substr):
+                for sel in sel_list:
+                    try:
+                        loc = frame.locator(sel).first
+                        if await loc.count() <= 0:
+                            continue
+                        if not await loc.is_visible(timeout=min(500, max(150, int(timeout_ms)))):
+                            continue
+                        if only_if_unchecked:
+                            aria = await loc.get_attribute("aria-checked")
+                            is_checked = str(aria or "").lower() == "true"
+                            if not is_checked:
+                                try:
+                                    is_checked = bool(
+                                        await loc.evaluate(
+                                            "(el) => el.checked === true || el.getAttribute('aria-checked') === 'true' || "
+                                            "String(el.className || '').toLowerCase().includes('checked')"
+                                        )
+                                    )
+                                except Exception:
+                                    is_checked = False
+                            if is_checked:
+                                return {
+                                    "ok": True,
+                                    "clicked": False,
+                                    "already_checked": True,
+                                    "selector": sel,
+                                    "frame_url": str(frame.url),
+                                }
+                        await loc.click(timeout=max(500, int(timeout_ms)))
+                        return {
+                            "ok": True,
+                            "clicked": True,
+                            "already_checked": False,
+                            "selector": sel,
+                            "frame_url": str(frame.url),
+                        }
+                    except Exception as e:
+                        logger.debug("find_frame_and_click failed on %s (%s): %s", sel, getattr(frame, "url", ""), e)
+                        continue
+            return dict(empty)
+
+        res = self._run_quietly(_act(), timeout=12.0)
+        return res if isinstance(res, dict) else dict(empty)
+
+    def inject_kuro_session(
+        self,
+        sdk_login_info: dict[str, Any],
+        *,
+        kr_sdk_storage: dict[str, Any] | str | None = None,
+        reload: bool = True,
+    ) -> dict[str, Any]:
+        """Inject Kuro Cloud Pinia ``sdkLoginInfo`` (and optional ``__KrSDK__``) into browser storage."""
+        if not self.connected():
+            return {"ok": False, "reloaded": False, "kr_sdk_written": False}
+
+        async def _act() -> dict[str, Any]:
+            # 1. Write sdkLoginInfo into mc.kurogames.com localStorage["useMcCloudGameAppStore"]
+            await self.page.evaluate(
+                """(info) => {
+                    let store = {};
+                    try {
+                        const raw = window.localStorage.getItem('useMcCloudGameAppStore');
+                        if (raw) {
+                            const parsed = JSON.parse(raw);
+                            if (parsed && typeof parsed === 'object') store = parsed;
+                        }
+                    } catch (e) {
+                        store = {};
+                    }
+                    const prev = (store.sdkLoginInfo && typeof store.sdkLoginInfo === 'object') ? store.sdkLoginInfo : {};
+                    store.sdkLoginInfo = Object.assign({}, prev, info || {});
+                    window.localStorage.setItem('useMcCloudGameAppStore', JSON.stringify(store));
+                }""",
+                dict(sdk_login_info),
+            )
+
+            # 2. Optionally write __KrSDK__ for usercenter.kurogames.com
+            kr_written = False
+            if kr_sdk_storage is not None:
+                kr_val = (
+                    kr_sdk_storage
+                    if isinstance(kr_sdk_storage, str)
+                    else json.dumps(kr_sdk_storage, ensure_ascii=False)
+                )
+                target_frame = None
+                for frame in self.page.frames:
+                    if "usercenter.kurogames.com" in str(getattr(frame, "url", "") or "").lower():
+                        target_frame = frame
+                        break
+                if target_frame is not None:
+                    try:
+                        await target_frame.evaluate(
+                            "(val) => { window.localStorage.setItem('__KrSDK__', val); }",
+                            kr_val,
+                        )
+                        kr_written = True
+                    except Exception as e:
+                        logger.debug("Writing __KrSDK__ to existing usercenter frame failed: %s", e)
+                elif self.browser is not None:
+                    temp_page = None
+                    try:
+                        temp_page = await self.browser.new_page()
+                        await temp_page.goto(
+                            "https://usercenter.kurogames.com/pro/h5_sdk/",
+                            wait_until="domcontentloaded",
+                            timeout=15000,
+                        )
+                        await temp_page.evaluate(
+                            "(val) => { window.localStorage.setItem('__KrSDK__', val); }",
+                            kr_val,
+                        )
+                        kr_written = True
+                    except Exception as e:
+                        logger.debug("Writing __KrSDK__ via temporary usercenter page failed: %s", e)
+                    finally:
+                        if temp_page is not None:
+                            try:
+                                await temp_page.close()
+                            except Exception:
+                                pass
+
+            reloaded = False
+            if reload:
+                await self.page.reload(wait_until="domcontentloaded", timeout=30000)
+                reloaded = True
+
+            return {"ok": True, "reloaded": reloaded, "kr_sdk_written": kr_written}
+
+        res = self._run_quietly(_act(), timeout=40.0)
+        return res if isinstance(res, dict) else {"ok": False, "reloaded": False, "kr_sdk_written": False}

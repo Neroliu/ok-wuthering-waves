@@ -63,7 +63,17 @@ class _FakeCapture:
         self.actions: list[tuple[str, Any]] = []
         self.eval_responses: list[Any] = []
         self.frame_handler: Any = None
-        self.auth_signals: dict[str, Any] = {"has_token": False, "cookie_keys": [], "storage_keys": []}
+        self.native_fill_handler: Any = None
+        self.native_click_handler: Any = None
+        self.native_visible_handler: Any = None
+        self.inject_handler: Any = None
+        self.auth_signals: dict[str, Any] = {
+            "has_token": False,
+            "has_sdk_token": False,
+            "cuid": "",
+            "cookie_keys": [],
+            "storage_keys": [],
+        }
         self._url = DEFAULT_CLOUD_URL
 
     def connected(self) -> bool:
@@ -98,6 +108,30 @@ class _FakeCapture:
 
     def get_auth_signals(self) -> dict[str, Any]:
         return dict(self.auth_signals)
+
+    def has_visible_selector_in_frames(self, selectors: Any, *, prefer_url_substr: str | None = None, timeout_ms: int = 400) -> dict[str, Any]:
+        self.actions.append(("has_visible_selector", (selectors, prefer_url_substr)))
+        if callable(self.native_visible_handler):
+            return self.native_visible_handler(selectors, prefer_url_substr)
+        return {"found": False, "selector": "", "frame_url": ""}
+
+    def find_frame_and_fill(self, selectors: Any, value: str, *, prefer_url_substr: str | None = None, timeout_ms: int = 2000) -> dict[str, Any]:
+        self.actions.append(("native_fill", (selectors, value, prefer_url_substr)))
+        if callable(self.native_fill_handler):
+            return self.native_fill_handler(selectors, value, prefer_url_substr)
+        return {"ok": False, "selector": "", "frame_url": ""}
+
+    def find_frame_and_click(self, selectors: Any, *, prefer_url_substr: str | None = None, only_if_unchecked: bool = False, timeout_ms: int = 2000) -> dict[str, Any]:
+        self.actions.append(("native_click", (selectors, only_if_unchecked, prefer_url_substr)))
+        if callable(self.native_click_handler):
+            return self.native_click_handler(selectors, only_if_unchecked, prefer_url_substr)
+        return {"ok": False, "clicked": False, "already_checked": False, "selector": "", "frame_url": ""}
+
+    def inject_kuro_session(self, sdk_login_info: dict[str, Any], *, kr_sdk_storage: Any = None, reload: bool = True) -> dict[str, Any]:
+        self.actions.append(("inject_session", (sdk_login_info, kr_sdk_storage, reload)))
+        if callable(self.inject_handler):
+            return self.inject_handler(sdk_login_info, kr_sdk_storage, reload)
+        return {"ok": False, "reloaded": False, "kr_sdk_written": False}
 
     def evaluate_js(self, script: str, arg: Any = None) -> Any:
         self.actions.append(("eval", arg))
@@ -570,7 +604,13 @@ class TestKuroCloudAndMaintenance(unittest.TestCase):
                         sim["dialog"] = False
                         sim["trigger"] = False
                         sim["profile"] = True
-                        cap.auth_signals = {"has_token": True, "cookie_keys": ["kuro_token"], "storage_keys": []}
+                        cap.auth_signals = {
+                            "has_token": True,
+                            "has_sdk_token": True,
+                            "cuid": "10086123",
+                            "cookie_keys": [],
+                            "storage_keys": [],
+                        }
                     return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"ok": True, "clicked": True, "text": "登录"}}]
                 return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": None}]
 
@@ -761,6 +801,237 @@ class TestKuroCloudAndMaintenance(unittest.TestCase):
             res_verify = mgr.sms_verify_code("123456", timeout=0.1, poll_interval=0.05)
             self.assertFalse(res_verify["ok"])
             self.assertFalse(res_verify["logged_in"])
+
+    def test_h5_sdk_native_controls_strict_pinia_token_and_session_inject(self):
+        from plugins.headless_cloud import kuro_cloud as kc
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = HeadlessRuntime(
+                settings_path=Path(td) / "headless_cloud.json",
+                configs_dir=Path(td),
+                logs_dir=Path(td) / "logs",
+            )
+            api = HeadlessApiService(rt, access_token="")
+
+            h5_url = "https://usercenter.kurogames.com/pro/h5_sdk/index.html"
+            sim = {
+                "h5_open": False,
+                "phone": "",
+                "agreed": False,
+                "code": "",
+                "countdown": 0,
+                "logged_in": False,
+                "cuid": "",
+            }
+            cap = _FakeCapture(visible_text="云·鸣潮 开始游戏")
+            # Even with NO login trigger visible on landing page, has_sdk_token=False MUST mean logged_in=False
+            cap.auth_signals = {
+                "has_token": False,
+                "has_sdk_token": False,
+                "cuid": "",
+                "cookie_keys": [],
+                "storage_keys": [],
+            }
+
+            def _frame_handler(script: str, arg: Any = None):
+                if script is kc._INSPECT_LOGIN_JS:
+                    frames = [
+                        {
+                            "url": DEFAULT_CLOUD_URL,
+                            "is_main": True,
+                            "offset": [0.0, 0.0],
+                            "result": {
+                                "text": "云·鸣潮 进入游戏 通行证ID: 10086" if sim["logged_in"] else "云·鸣潮 开始游戏",
+                                "login_dialog_visible": False,
+                                "login_trigger_visible": False,
+                                "user_profile_visible": sim["logged_in"],
+                                "h5_sdk_phone_visible": False,
+                                "h5_sdk_code_visible": False,
+                                "captcha_active": False,
+                                "captcha_box": None,
+                                "captcha_hint": "",
+                                "sms_countdown": 0,
+                                "sms_sent_toast": False,
+                                "error_message": "",
+                            },
+                        }
+                    ]
+                    if sim["h5_open"]:
+                        frames.append(
+                            {
+                                "url": h5_url,
+                                "is_main": False,
+                                "offset": [600.0, 200.0],
+                                "result": {
+                                    "text": f"手机号登录 {sim['countdown']}s" if sim["countdown"] else "手机号登录 获取验证码",
+                                    "login_dialog_visible": True,
+                                    "login_trigger_visible": False,
+                                    "user_profile_visible": False,
+                                    "h5_sdk_phone_visible": True,
+                                    "h5_sdk_code_visible": True,
+                                    "captcha_active": False,
+                                    "captcha_box": None,
+                                    "captcha_hint": "",
+                                    "sms_countdown": sim["countdown"],
+                                    "sms_sent_toast": False,
+                                    "error_message": "",
+                                },
+                            }
+                        )
+                    return frames
+                if script is kc._CLICK_TEXT_JS:
+                    sim["h5_open"] = True
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "开始游戏"}}]
+                return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": None}]
+
+            def _visible_handler(selectors, prefer_url):
+                if sim["h5_open"] and "#anchor-phone" in selectors:
+                    return {"found": True, "selector": "#anchor-phone", "frame_url": h5_url}
+                return {"found": False, "selector": "", "frame_url": ""}
+
+            def _fill_handler(selectors, value, prefer_url):
+                if not sim["h5_open"]:
+                    return {"ok": False, "selector": "", "frame_url": ""}
+                if "#anchor-phone" in selectors:
+                    sim["phone"] = value
+                    return {"ok": True, "selector": "#anchor-phone", "frame_url": h5_url}
+                if "#anchor-code" in selectors:
+                    sim["code"] = value
+                    return {"ok": True, "selector": "#anchor-code", "frame_url": h5_url}
+                return {"ok": False, "selector": "", "frame_url": ""}
+
+            def _click_handler(selectors, only_if_unchecked, prefer_url):
+                if not sim["h5_open"]:
+                    return {"ok": False, "clicked": False, "already_checked": False, "selector": "", "frame_url": ""}
+                if "#anchor-agreement" in selectors:
+                    if only_if_unchecked and sim["agreed"]:
+                        return {"ok": True, "clicked": False, "already_checked": True, "selector": "#anchor-agreement", "frame_url": h5_url}
+                    sim["agreed"] = True
+                    return {"ok": True, "clicked": True, "already_checked": False, "selector": "#anchor-agreement", "frame_url": h5_url}
+                if "#anchor-get-code" in selectors:
+                    sim["countdown"] = 60
+                    return {"ok": True, "clicked": True, "already_checked": False, "selector": "#anchor-get-code", "frame_url": h5_url}
+                if "#anchor-login" in selectors:
+                    sim["h5_open"] = False
+                    sim["logged_in"] = True
+                    sim["cuid"] = "99887766"
+                    cap.auth_signals = {
+                        "has_token": True,
+                        "has_sdk_token": True,
+                        "cuid": "99887766",
+                        "cookie_keys": [],
+                        "storage_keys": [],
+                    }
+                    return {"ok": True, "clicked": True, "already_checked": False, "selector": "#anchor-login", "frame_url": h5_url}
+                return {"ok": False, "clicked": False, "already_checked": False, "selector": "", "frame_url": ""}
+
+            cap.frame_handler = _frame_handler
+            cap.native_visible_handler = _visible_handler
+            cap.native_fill_handler = _fill_handler
+            cap.native_click_handler = _click_handler
+            rt._browser_capture = cap
+
+            # 1. Landing page without login trigger and without Pinia sdkLoginInfo MUST be logged_in=False
+            st, res = api.handle_json("GET", "/api/cloudgame/login/status")
+            self.assertEqual(st, 200)
+            self.assertFalse(res["data"]["logged_in"])
+            self.assertFalse(res["data"]["has_sdk_token"])
+            self.assertEqual(res["data"]["state"], "need_login")
+
+            # 2. login/open with force=True opens Kuro H5 SDK iframe & detects #anchor-phone
+            st, res = api.handle_json("POST", "/api/cloudgame/login/open", body={"force": True, "timeout": 0.3, "poll_interval": 0.05})
+            self.assertEqual(st, 200)
+            self.assertFalse(res["data"]["logged_in"])
+            self.assertTrue(res["data"]["h5_sdk_frame_present"])
+            self.assertTrue(res["data"]["h5_sdk_phone_visible"])
+
+            # 3. Native #anchor-phone fill + #anchor-agreement click
+            st, res = api.handle_json("POST", "/api/cloudgame/login/phone", body={"phone": "13900139000", "agree": True})
+            self.assertEqual(st, 200)
+            self.assertEqual(sim["phone"], "13900139000")
+            self.assertTrue(sim["agreed"])
+            self.assertEqual(res["data"]["selector"], "#anchor-phone")
+
+            # 4. Native #anchor-get-code click -> countdown 60s
+            st, res = api.handle_json("POST", "/api/cloudgame/login/code/send", body={"timeout": 0.3, "poll_interval": 0.05})
+            self.assertEqual(st, 200)
+            self.assertEqual(res["data"]["stage"], "code_sent")
+            self.assertEqual(res["data"]["sms_countdown"], 60)
+
+            # 5. Native 4-digit SMS code fill on #anchor-code
+            st, res = api.handle_json("POST", "/api/cloudgame/login/code/input", body={"code": "4829"})
+            self.assertEqual(st, 200)
+            self.assertEqual(sim["code"], "4829")
+            self.assertEqual(res["data"]["selector"], "#anchor-code")
+
+            # 6. Native #anchor-login submit -> verified via has_sdk_token + cuid
+            st, res = api.handle_json("POST", "/api/cloudgame/login/submit", body={"account_tag": "h5acct", "timeout": 0.3, "poll_interval": 0.05})
+            self.assertEqual(st, 200)
+            self.assertTrue(res["success"])
+            self.assertTrue(res["data"]["logged_in"])
+            self.assertTrue(res["data"]["has_sdk_token"])
+            self.assertEqual(res["data"]["cuid"], "99887766")
+
+            # 7. force=True on login/open works even when currently logged in
+            st, res = api.handle_json("POST", "/api/cloudgame/login/open", body={"force": True, "timeout": 0.2, "poll_interval": 0.05})
+            self.assertEqual(st, 200)
+            self.assertEqual(res["data"]["stage"], "login_dialog_open")
+
+            # 8. POST /api/cloudgame/session/inject validation + success + unverified failure
+            sim["h5_open"] = False
+            sim["logged_in"] = False
+            cap.auth_signals = {"has_token": False, "has_sdk_token": False, "cuid": "", "cookie_keys": [], "storage_keys": []}
+
+            st, res = api.handle_json("POST", "/api/cloudgame/session/inject", body={"sdk_login_info": {"token": "only-tok"}})
+            self.assertEqual(st, 400)
+            self.assertEqual(res["data"]["stage"], "invalid_session")
+
+            def _inject_ok(info, kr_sdk, reload_flag):
+                sim["logged_in"] = True
+                sim["cuid"] = info["cuid"]
+                cap.auth_signals = {
+                    "has_token": True,
+                    "has_sdk_token": True,
+                    "cuid": info["cuid"],
+                    "cookie_keys": [],
+                    "storage_keys": [],
+                }
+                return {"ok": True, "reloaded": reload_flag, "kr_sdk_written": kr_sdk is not None}
+
+            cap.inject_handler = _inject_ok
+            st, res = api.handle_json(
+                "POST",
+                "/api/cloudgame/session/inject",
+                body={
+                    "account_tag": "inj1",
+                    "sdk_login_info": {"token": "tok-xyz", "cuid": "77665544", "phone": "139****9000"},
+                    "kr_sdk_storage": {"token": "tok-xyz"},
+                    "reload": True,
+                    "verify_timeout": 0.3,
+                    "poll_interval": 0.05,
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(res["success"])
+            self.assertTrue(res["data"]["logged_in"])
+            self.assertEqual(res["data"]["stage"], "session_injected")
+            self.assertEqual(res["data"]["cuid"], "77665544")
+            self.assertTrue(res["data"]["kr_sdk_written"])
+            self.assertTrue((Path(td) / "cloud_sessions" / "inj1.enc").is_file())
+
+            # Unverified inject (token rejected by page) must return 400
+            sim["logged_in"] = False
+            cap.auth_signals = {"has_token": False, "has_sdk_token": False, "cuid": "", "cookie_keys": [], "storage_keys": []}
+            cap.inject_handler = lambda info, kr_sdk, reload_flag: {"ok": True, "reloaded": True, "kr_sdk_written": False}
+            st, res = api.handle_json(
+                "POST",
+                "/api/cloudgame/session/inject",
+                body={"sdk_login_info": {"token": "expired", "cuid": "12345"}, "verify_timeout": 0.1, "poll_interval": 0.05},
+            )
+            self.assertEqual(st, 400)
+            self.assertFalse(res["success"])
+            self.assertFalse(res["data"]["logged_in"])
+            self.assertEqual(res["data"]["stage"], "session_inject_unverified")
 
     def test_enter_game_raises_on_login_required(self):
         with tempfile.TemporaryDirectory() as td:

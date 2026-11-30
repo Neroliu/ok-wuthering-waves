@@ -47,12 +47,16 @@ _CLICK_TEXT_JS = r"""(candidates) => {
   return { clicked: false, text: '' };
 }"""
 
+H5_SDK_FRAME_URL_HINT = "usercenter.kurogames.com/pro/h5_sdk"
+
 _INSPECT_LOGIN_JS = r"""() => {
   const result = {
     text: '',
     login_dialog_visible: false,
     login_trigger_visible: false,
     user_profile_visible: false,
+    h5_sdk_phone_visible: false,
+    h5_sdk_code_visible: false,
     captcha_active: false,
     captcha_box: null,
     captcha_hint: '',
@@ -103,6 +107,7 @@ _INSPECT_LOGIN_JS = r"""() => {
         c.indexOf('dialog') >= 0 || c.indexOf('modal') >= 0 ||
         c.indexOf('login-form') >= 0 || c.indexOf('loginform') >= 0 ||
         c.indexOf('login-box') >= 0 || c.indexOf('loginbox') >= 0 ||
+        c.indexOf('__sdk__') >= 0 ||
         role === 'dialog' || p.tagName === 'FORM'
       ) return true;
       p = p.parentElement;
@@ -110,24 +115,31 @@ _INSPECT_LOGIN_JS = r"""() => {
     return false;
   };
 
-  // 1. Login dialog / phone or code entry form
+  // 1. Login dialog / Kuro H5 SDK anchors / phone or code entry form
+  const anchorPhone = document.querySelector('#anchor-phone');
+  const anchorCode = document.querySelector('#anchor-code, .__sdk__verification-code');
+  result.h5_sdk_phone_visible = isVisible(anchorPhone);
+  result.h5_sdk_code_visible = isVisible(anchorCode);
+
   const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
-  let inputHintHit = false;
-  for (const el of inputs) {
-    const hint = hintOf(el);
-    if (
-      hint.indexOf('手机') >= 0 || hint.indexOf('phone') >= 0 || hint.indexOf('tel') >= 0 ||
-      hint.indexOf('mobile') >= 0 || hint.indexOf('验证码') >= 0 || hint.indexOf('code') >= 0 ||
-      hint.indexOf('sms') >= 0
-    ) {
-      inputHintHit = true;
-      break;
+  let inputHintHit = result.h5_sdk_phone_visible || result.h5_sdk_code_visible;
+  if (!inputHintHit) {
+    for (const el of inputs) {
+      const hint = hintOf(el);
+      if (
+        hint.indexOf('手机') >= 0 || hint.indexOf('phone') >= 0 || hint.indexOf('tel') >= 0 ||
+        hint.indexOf('mobile') >= 0 || hint.indexOf('验证码') >= 0 || hint.indexOf('code') >= 0 ||
+        hint.indexOf('sms') >= 0
+      ) {
+        inputHintHit = true;
+        break;
+      }
     }
   }
   let dialogTextHit = false;
   if (!inputHintHit) {
     const containers = Array.from(document.querySelectorAll(
-      'form, [role="dialog"], [class*="dialog"], [class*="modal"], [class*="login"], [class*="Login"]'
+      'form, [role="dialog"], [class*="dialog"], [class*="modal"], [class*="login"], [class*="Login"], [class*="__sdk__"]'
     )).filter(isVisible);
     for (const c of containers) {
       const t = textOf(c);
@@ -149,35 +161,27 @@ _INSPECT_LOGIN_JS = r"""() => {
     if (!compact || compact.length > 6) continue;
     if (triggerTexts.indexOf(compact) < 0) continue;
     if (inDialog(el) || inCaptcha(el)) continue;
+    if (el.id === 'anchor-login') continue;
     if (el.tagName === 'BUTTON' && String(el.type || '').toLowerCase() === 'submit') continue;
     result.login_trigger_visible = true;
     break;
   }
 
-  // 3. Logged-in profile signals
+  // 3. Logged-in profile signals (strict: never match generic landing-page avatars)
   if (
     /1\d{2}\*{3,4}\d{4}/.test(text) ||
-    text.indexOf('退出登录') >= 0 || text.indexOf('切换账号') >= 0 || text.indexOf('注销登录') >= 0
+    /通行证\s*ID/i.test(text) ||
+    text.indexOf('退出登录') >= 0 ||
+    text.indexOf('切换账号') >= 0 ||
+    text.indexOf('注销登录') >= 0
   ) {
     result.user_profile_visible = true;
-  } else {
-    const profileEls = Array.from(document.querySelectorAll(
-      '[class*="avatar"], [class*="user-info"], [class*="userinfo"], [class*="user-profile"], ' +
-      '[class*="user-center"], [class*="usercenter"], img[class*="avatar"]'
-    )).filter(isVisible);
-    for (const el of profileEls) {
-      const r = el.getBoundingClientRect();
-      if (r.width >= 20 && r.height >= 20) {
-        result.user_profile_visible = true;
-        break;
-      }
-    }
   }
 
   // 4. Human verification (CAPTCHA) detection only; never solved here
   const captchaSelectors = [
-    '.geetest_panel', '.geetest_box', '.geetest_widget', '[class*="geetest"]',
-    '[class*="captcha"]', '[id*="captcha"]', 'iframe[src*="captcha"]'
+    '.geetest_panel', '.geetest_box', '.geetest_widget', '.geetest_popup_box', '.geetest_window',
+    '[class*="geetest"]', '[class*="captcha"]', '[id*="captcha"]', 'iframe[src*="captcha"]'
   ];
   const captchaTexts = ['请完成安全验证', '拖动滑块', '向右滑动', '安全验证', '点击图中', '图形验证码', '请按顺序点击'];
   const captchaEls = [];
@@ -273,26 +277,42 @@ _INSPECT_LOGIN_JS = r"""() => {
     text.indexOf('验证码已发送') >= 0 || text.indexOf('发送成功') >= 0 || text.indexOf('已发送至') >= 0
   );
 
-  // 6. Visible error message
+  // 6. Visible error message (including Kuro H5 SDK Modal.message / toast)
   const errPatterns = [
     '验证码错误', '验证码不正确', '验证码已过期', '验证码失效', '验证码无效', '手机号格式',
-    '请输入正确的手机号', '请先阅读并同意', '请勾选', '操作过于频繁', '发送过于频繁',
-    '发送失败', '登录失败', '请求频繁'
+    '请输入正确的手机号', '请输入手机号', '请先阅读并同意', '请勾选', '操作过于频繁', '发送过于频繁',
+    '发送失败', '登录失败', '请求频繁', '获取验证码失败', '网络异常'
   ];
-  const lines = text.split(/\n+/);
-  for (const line of lines) {
-    const clean = line.replace(/\s+/g, ' ').trim();
-    if (!clean) continue;
-    let hit = false;
+  const toastNodes = Array.from(document.querySelectorAll(
+    '.Modal-message, [class*="Modal"] [class*="message"], [class*="toast"], [class*="Toast"], [class*="alert"], [role="alert"]'
+  )).filter(isVisible);
+  for (const node of toastNodes) {
+    const t = textOf(node);
+    if (!t || t.length > 100) continue;
     for (const p of errPatterns) {
-      if (clean.indexOf(p) >= 0) {
-        hit = true;
+      if (t.indexOf(p) >= 0) {
+        result.error_message = t.slice(0, 100);
         break;
       }
     }
-    if (hit) {
-      result.error_message = clean.slice(0, 100);
-      break;
+    if (result.error_message) break;
+  }
+  if (!result.error_message) {
+    const lines = text.split(/\n+/);
+    for (const line of lines) {
+      const clean = line.replace(/\s+/g, ' ').trim();
+      if (!clean) continue;
+      let hit = false;
+      for (const p of errPatterns) {
+        if (clean.indexOf(p) >= 0) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) {
+        result.error_message = clean.slice(0, 100);
+        break;
+      }
     }
   }
   return result;
@@ -322,24 +342,36 @@ _FILL_PHONE_JS = r"""({ phone, agree }) => {
     ((el && el.getAttribute && el.getAttribute('aria-label')) || '') + ' ' + ((el && el.type) || '')
   ).toLowerCase();
 
-  const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
-  let phoneInput = inputs.find((el) => {
-    const hint = hintOf(el);
-    return hint.indexOf('手机') >= 0 || hint.indexOf('phone') >= 0 || hint.indexOf('tel') >= 0 ||
-      hint.indexOf('mobile') >= 0 || hint.indexOf('账号') >= 0 || hint.indexOf('account') >= 0;
-  });
+  let phoneInput = document.querySelector('#anchor-phone');
+  if (!isVisible(phoneInput)) {
+    const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
+    phoneInput = inputs.find((el) => {
+      const hint = hintOf(el);
+      return hint.indexOf('手机') >= 0 || hint.indexOf('phone') >= 0 || hint.indexOf('tel') >= 0 ||
+        hint.indexOf('mobile') >= 0 || hint.indexOf('账号') >= 0 || hint.indexOf('account') >= 0;
+    });
+  }
   if (!phoneInput) return { ok: false, stage: 'phone_input_not_found' };
   setInputValue(phoneInput, phone);
 
   if (agree) {
-    const checkboxes = Array.from(document.querySelectorAll(
-      'input[type="checkbox"], [role="checkbox"], .checkbox, .agree-checkbox'
-    )).filter(isVisible);
-    for (const cb of checkboxes) {
-      const checked = cb.checked === true || cb.getAttribute('aria-checked') === 'true' ||
-        String(cb.className || '').indexOf('checked') >= 0;
+    const anchorAgree = document.querySelector('#anchor-agreement');
+    if (isVisible(anchorAgree)) {
+      const checked = anchorAgree.checked === true || anchorAgree.getAttribute('aria-checked') === 'true' ||
+        String(anchorAgree.className || '').indexOf('checked') >= 0;
       if (!checked) {
-        try { cb.click(); } catch (e) {}
+        try { anchorAgree.click(); } catch (e) {}
+      }
+    } else {
+      const checkboxes = Array.from(document.querySelectorAll(
+        'input[type="checkbox"], [role="checkbox"], .checkbox, .agree-checkbox'
+      )).filter(isVisible);
+      for (const cb of checkboxes) {
+        const checked = cb.checked === true || cb.getAttribute('aria-checked') === 'true' ||
+          String(cb.className || '').indexOf('checked') >= 0;
+        if (!checked) {
+          try { cb.click(); } catch (e) {}
+        }
       }
     }
   }
@@ -372,14 +404,17 @@ _FILL_CODE_JS = r"""(code) => {
     ((el && el.getAttribute && el.getAttribute('aria-label')) || '') + ' ' + ((el && el.type) || '')
   ).toLowerCase();
 
-  const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
-  let codeInput = inputs.find((el) => {
-    const hint = hintOf(el);
-    return hint.indexOf('验证码') >= 0 || hint.indexOf('code') >= 0 || hint.indexOf('sms') >= 0 ||
-      hint.indexOf('verify') >= 0;
-  });
-  if (!codeInput && inputs.length >= 2) {
-    codeInput = inputs[1];
+  let codeInput = document.querySelector('#anchor-code, .__sdk__verification-code');
+  if (!isVisible(codeInput)) {
+    const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
+    codeInput = inputs.find((el) => {
+      const hint = hintOf(el);
+      return hint.indexOf('验证码') >= 0 || hint.indexOf('code') >= 0 || hint.indexOf('sms') >= 0 ||
+        hint.indexOf('verify') >= 0;
+    });
+    if (!codeInput && inputs.length >= 2) {
+      codeInput = inputs[1];
+    }
   }
   if (!codeInput) return { ok: false, stage: 'code_input_not_found' };
   setInputValue(codeInput, code);
@@ -396,6 +431,15 @@ _CLICK_SEND_CODE_JS = r"""() => {
     return r.width > 0 && r.height > 0;
   };
   const textOf = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const anchorBtn = document.querySelector('#anchor-get-code');
+  if (isVisible(anchorBtn)) {
+    try {
+      anchorBtn.click();
+      return { clicked: true, text: textOf(anchorBtn) || '#anchor-get-code' };
+    } catch (e) {
+      return { clicked: false, text: '#anchor-get-code' };
+    }
+  }
   const targets = ['获取验证码', '发送验证码', '重新获取', '重新发送'];
   const els = Array.from(document.querySelectorAll('button, div, span, a')).filter(isVisible);
   for (const t of targets) {
@@ -442,6 +486,7 @@ _CLICK_LOGIN_SUBMIT_JS = r"""({ agree }) => {
         c.indexOf('dialog') >= 0 || c.indexOf('modal') >= 0 ||
         c.indexOf('login-form') >= 0 || c.indexOf('loginform') >= 0 ||
         c.indexOf('login-box') >= 0 || c.indexOf('loginbox') >= 0 ||
+        c.indexOf('__sdk__') >= 0 ||
         role === 'dialog' || p.tagName === 'FORM'
       ) return true;
       p = p.parentElement;
@@ -449,15 +494,33 @@ _CLICK_LOGIN_SUBMIT_JS = r"""({ agree }) => {
     return false;
   };
   if (agree) {
-    const boxes = Array.from(document.querySelectorAll(
-      'input[type="checkbox"], [role="checkbox"], .checkbox, .agree-checkbox'
-    )).filter(isVisible);
-    for (const cb of boxes) {
-      const checked = cb.checked === true || cb.getAttribute('aria-checked') === 'true' ||
-        String(cb.className || '').indexOf('checked') >= 0;
+    const anchorAgree = document.querySelector('#anchor-agreement');
+    if (isVisible(anchorAgree)) {
+      const checked = anchorAgree.checked === true || anchorAgree.getAttribute('aria-checked') === 'true' ||
+        String(anchorAgree.className || '').indexOf('checked') >= 0;
       if (!checked) {
-        try { cb.click(); } catch (e) {}
+        try { anchorAgree.click(); } catch (e) {}
       }
+    } else {
+      const boxes = Array.from(document.querySelectorAll(
+        'input[type="checkbox"], [role="checkbox"], .checkbox, .agree-checkbox'
+      )).filter(isVisible);
+      for (const cb of boxes) {
+        const checked = cb.checked === true || cb.getAttribute('aria-checked') === 'true' ||
+          String(cb.className || '').indexOf('checked') >= 0;
+        if (!checked) {
+          try { cb.click(); } catch (e) {}
+        }
+      }
+    }
+  }
+  const anchorLogin = document.querySelector('#anchor-login');
+  if (isVisible(anchorLogin)) {
+    try {
+      anchorLogin.click();
+      return { ok: true, clicked: true, text: textOf(anchorLogin) || '#anchor-login' };
+    } catch (e) {
+      return { ok: false, clicked: false, text: '#anchor-login' };
     }
   }
   const targets = ['登录', '立即登录', '登 录', '登录/注册', '确认登录'];
@@ -627,7 +690,11 @@ class KuroCloudManager:
                     except (TypeError, ValueError, IndexError):
                         ox = 0.0
                         oy = 0.0
-                    frames.append({"result": item.get("result"), "offset": [ox, oy]})
+                    frames.append({
+                        "url": str(item.get("url") or ""),
+                        "result": item.get("result"),
+                        "offset": [ox, oy],
+                    })
                 return frames, True
 
         try:
@@ -641,7 +708,7 @@ class KuroCloudManager:
         except Exception as e:  # pragma: no cover - backend specific
             logger.debug("evaluate_js failed: %s", e)
             result = None
-        frames.append({"result": result, "offset": [0.0, 0.0]})
+        frames.append({"url": "", "result": result, "offset": [0.0, 0.0]})
         return frames, False
 
     def _click_text_frames(self, cap: HeadlessBrowserCaptureMethod, candidates: list[str]) -> dict[str, Any] | None:
@@ -655,10 +722,10 @@ class KuroCloudManager:
     def inspect_login_state(self) -> dict[str, Any]:
         """Cross-frame login probe with a strict logged-in verdict.
 
-        Page copy such as ``开始游戏`` / ``进入游戏`` / ``云游戏时长`` never implies a
-        login by itself. Login is only accepted when the page is actually streaming
-        or queuing, or when no login dialog/trigger is present and an authenticated
-        profile signal or auth token is observed.
+        Page copy such as ``开始游戏`` / ``进入游戏`` / ``云游戏时长`` or generic avatars
+        never implies a login by itself. Login is only accepted when the page is
+        actually streaming or queuing, or when no login dialog/trigger is visible and
+        the real Kuro Pinia SDK token (``has_sdk_token == True``) is present.
         """
         captcha_default = {"active": False, "box": None, "hint": ""}
         cap = self._capture()
@@ -677,6 +744,11 @@ class KuroCloudManager:
                 "login_trigger_visible": False,
                 "user_profile_visible": False,
                 "auth_token_present": False,
+                "has_sdk_token": False,
+                "cuid": "",
+                "h5_sdk_frame_present": False,
+                "h5_sdk_phone_visible": False,
+                "h5_sdk_code_visible": False,
                 "text": "",
                 "video_live": False,
                 "in_queue": False,
@@ -690,6 +762,9 @@ class KuroCloudManager:
         login_dialog_visible = False
         login_trigger_visible = False
         user_profile_visible = False
+        h5_sdk_frame_present = False
+        h5_sdk_phone_visible = False
+        h5_sdk_code_visible = False
         captcha_active = False
         captcha_hint = ""
         captcha_box: dict[str, float] | None = None
@@ -699,6 +774,9 @@ class KuroCloudManager:
         error_message = ""
 
         for frame in frames:
+            frame_url = str(frame.get("url") or "").lower()
+            if H5_SDK_FRAME_URL_HINT in frame_url:
+                h5_sdk_frame_present = True
             res = frame.get("result")
             if not isinstance(res, dict):
                 continue
@@ -708,6 +786,8 @@ class KuroCloudManager:
             login_dialog_visible = login_dialog_visible or bool(res.get("login_dialog_visible"))
             login_trigger_visible = login_trigger_visible or bool(res.get("login_trigger_visible"))
             user_profile_visible = user_profile_visible or bool(res.get("user_profile_visible"))
+            h5_sdk_phone_visible = h5_sdk_phone_visible or bool(res.get("h5_sdk_phone_visible"))
+            h5_sdk_code_visible = h5_sdk_code_visible or bool(res.get("h5_sdk_code_visible"))
             captcha_active = captcha_active or bool(res.get("captcha_active"))
             if not captcha_hint:
                 hint = res.get("captcha_hint") or ""
@@ -742,6 +822,9 @@ class KuroCloudManager:
                         captcha_area = area
                         captcha_box = {"x": bx, "y": by, "width": bw, "height": bh}
 
+        if h5_sdk_phone_visible or h5_sdk_code_visible:
+            login_dialog_visible = True
+
         if not used_all_frames and not "".join(text_parts).strip():
             visible_fn = getattr(cap, "get_visible_text", None)
             if callable(visible_fn):
@@ -755,7 +838,8 @@ class KuroCloudManager:
 
         merged_text = "\n".join(text_parts)
 
-        auth_token_present = False
+        has_sdk_token = False
+        cuid = ""
         signals_fn = getattr(cap, "get_auth_signals", None)
         if callable(signals_fn):
             try:
@@ -764,11 +848,19 @@ class KuroCloudManager:
                 logger.debug("get_auth_signals failed: %s", e)
                 signals = {}
             if isinstance(signals, dict):
-                auth_token_present = bool(
-                    signals.get("has_token")
-                    or signals.get("token_present")
-                    or signals.get("authenticated")
-                )
+                cuid = str(signals.get("cuid") or "")
+                if "has_sdk_token" in signals:
+                    has_sdk_token = bool(signals.get("has_sdk_token"))
+                else:
+                    has_sdk_token = bool(
+                        signals.get("has_token")
+                        or signals.get("token_present")
+                        or signals.get("authenticated")
+                    )
+
+        auth_token_present = bool(has_sdk_token)
+        if has_sdk_token and "进入游戏" in merged_text:
+            user_profile_visible = True
 
         video_live = False
         video_fn = getattr(cap, "has_live_webrtc_video", None)
@@ -784,11 +876,14 @@ class KuroCloudManager:
 
         if video_live or in_queue:
             logged_in = True
+        elif not has_sdk_token:
+            # Strict rule: without a real Pinia sdkLoginInfo token+cuid, lobby copy never counts as logged in
+            logged_in = False
         else:
             logged_in = (
                 not login_dialog_visible
                 and not login_trigger_visible
-                and (user_profile_visible or auth_token_present)
+                and has_sdk_token
             )
 
         with self._lock:
@@ -824,6 +919,11 @@ class KuroCloudManager:
             "login_trigger_visible": bool(login_trigger_visible),
             "user_profile_visible": bool(user_profile_visible),
             "auth_token_present": bool(auth_token_present),
+            "has_sdk_token": bool(has_sdk_token),
+            "cuid": cuid,
+            "h5_sdk_frame_present": bool(h5_sdk_frame_present),
+            "h5_sdk_phone_visible": bool(h5_sdk_phone_visible),
+            "h5_sdk_code_visible": bool(h5_sdk_code_visible),
             "text": merged_text,
             "video_live": bool(video_live),
             "in_queue": bool(in_queue),
@@ -1106,8 +1206,14 @@ class KuroCloudManager:
         )
         return result
 
-    def login_open(self, *, timeout: float = 5.0, poll_interval: float = 0.4) -> dict[str, Any]:
-        """Open the phone/SMS login dialog by clicking a visible login entry."""
+    def login_open(
+        self,
+        *,
+        force: bool = False,
+        timeout: float = 8.0,
+        poll_interval: float = 0.4,
+    ) -> dict[str, Any]:
+        """Open the Kuro H5 SDK phone/SMS login dialog by clicking a visible login/start entry."""
         cap = self._capture()
         if cap is None or not cap.connected():
             return self._login_stopped("browser_not_running", "无头浏览器未启动")
@@ -1116,16 +1222,31 @@ class KuroCloudManager:
         if maint:
             raise ServerMaintenanceError("检测到云游戏服务器正在维护", detail=maint)
 
+        def _h5_phone_ready(state: dict[str, Any]) -> bool:
+            if state.get("h5_sdk_phone_visible"):
+                return True
+            check_fn = getattr(cap, "has_visible_selector_in_frames", None)
+            if callable(check_fn):
+                try:
+                    probe = check_fn(["#anchor-phone"], prefer_url_substr=H5_SDK_FRAME_URL_HINT)
+                    if isinstance(probe, dict) and probe.get("found"):
+                        return True
+                except Exception:
+                    pass
+            return False
+
         st = self.inspect_login_state()
-        if st["logged_in"]:
+        if not force and st["logged_in"]:
             return self._login_result(
                 True,
                 True,
                 "already_logged_in",
                 "当前已处于登录状态",
                 state=st["state"],
+                has_sdk_token=bool(st.get("has_sdk_token")),
+                cuid=str(st.get("cuid") or ""),
             )
-        if st["login_dialog_visible"]:
+        if not force and (st["login_dialog_visible"] or _h5_phone_ready(st)):
             return self._login_result(
                 True,
                 False,
@@ -1137,14 +1258,19 @@ class KuroCloudManager:
                 sms_countdown=int(st["sms_countdown"]),
                 error_message=st["error_message"],
                 login_dialog_visible=True,
+                h5_sdk_frame_present=bool(st.get("h5_sdk_frame_present")),
+                h5_sdk_phone_visible=bool(st.get("h5_sdk_phone_visible") or _h5_phone_ready(st)),
+                has_sdk_token=bool(st.get("has_sdk_token")),
+                cuid=str(st.get("cuid") or ""),
             )
 
-        self._click_text_frames(cap, ["手机号登录", "立即登录", "登录/注册", "登录", "开始游戏", "进入游戏"])
+        self._click_text_frames(cap, ["开始游戏", "登录", "手机号登录", "立即登录", "登录/注册", "进入游戏"])
 
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
             st = self.inspect_login_state()
-            if st["login_dialog_visible"]:
+            phone_ready = _h5_phone_ready(st)
+            if phone_ready or st["login_dialog_visible"]:
                 return self._login_result(
                     True,
                     False,
@@ -1156,14 +1282,20 @@ class KuroCloudManager:
                     sms_countdown=int(st["sms_countdown"]),
                     error_message=st["error_message"],
                     login_dialog_visible=True,
+                    h5_sdk_frame_present=bool(st.get("h5_sdk_frame_present")),
+                    h5_sdk_phone_visible=bool(phone_ready),
+                    has_sdk_token=bool(st.get("has_sdk_token")),
+                    cuid=str(st.get("cuid") or ""),
                 )
-            if st["logged_in"]:
+            if not force and st["logged_in"]:
                 return self._login_result(
                     True,
                     True,
                     "already_logged_in",
                     "检测到已登录",
                     state=st["state"],
+                    has_sdk_token=bool(st.get("has_sdk_token")),
+                    cuid=str(st.get("cuid") or ""),
                 )
             if time.monotonic() >= deadline:
                 break
@@ -1175,10 +1307,14 @@ class KuroCloudManager:
             "login_dialog_not_found",
             "未检测到登录弹窗，请查看左侧实时画面手动点击登录",
             state=st["state"],
+            h5_sdk_frame_present=bool(st.get("h5_sdk_frame_present")),
+            h5_sdk_phone_visible=False,
+            has_sdk_token=bool(st.get("has_sdk_token")),
+            cuid=str(st.get("cuid") or ""),
         )
 
     def login_input_phone(self, phone: str, *, agree: bool = True) -> dict[str, Any]:
-        """Fill the visible phone input across frames, ticking agreement if requested."""
+        """Fill the phone input (preferring native Playwright fill on Kuro H5 SDK ``#anchor-phone``)."""
         cap = self._capture()
         if cap is None or not cap.connected():
             return self._login_stopped("browser_not_running", "无头浏览器未启动")
@@ -1191,11 +1327,37 @@ class KuroCloudManager:
         if not re.fullmatch(r"\d{6,15}", phone_clean):
             return self._login_result(False, False, "invalid_phone", "手机号格式不正确", state=self.state)
 
-        frames, _ = self._eval_frames(cap, _FILL_PHONE_JS, {"phone": phone_clean, "agree": bool(agree)})
-        filled = any(
-            isinstance(frame.get("result"), dict) and frame["result"].get("ok")
-            for frame in frames
-        )
+        filled = False
+        used_selector = ""
+        fill_fn = getattr(cap, "find_frame_and_fill", None)
+        if callable(fill_fn):
+            try:
+                native_res = fill_fn(["#anchor-phone"], phone_clean, prefer_url_substr=H5_SDK_FRAME_URL_HINT)
+            except Exception as e:
+                logger.debug("Native #anchor-phone fill failed: %s", e)
+                native_res = None
+            if isinstance(native_res, dict) and native_res.get("ok"):
+                filled = True
+                used_selector = str(native_res.get("selector") or "#anchor-phone")
+                if agree:
+                    click_fn = getattr(cap, "find_frame_and_click", None)
+                    if callable(click_fn):
+                        try:
+                            click_fn(
+                                ["#anchor-agreement"],
+                                prefer_url_substr=H5_SDK_FRAME_URL_HINT,
+                                only_if_unchecked=True,
+                            )
+                        except Exception as e:
+                            logger.debug("Native #anchor-agreement click failed: %s", e)
+
+        if not filled:
+            frames, _ = self._eval_frames(cap, _FILL_PHONE_JS, {"phone": phone_clean, "agree": bool(agree)})
+            filled = any(
+                isinstance(frame.get("result"), dict) and frame["result"].get("ok")
+                for frame in frames
+            )
+
         if not filled:
             return self._login_result(
                 False,
@@ -1213,10 +1375,11 @@ class KuroCloudManager:
             state=self.state,
             phone_masked=self._mask_phone(phone_clean),
             agreed=bool(agree),
+            selector=used_selector,
         )
 
-    def login_send_code(self, *, timeout: float = 4.0, poll_interval: float = 0.4) -> dict[str, Any]:
-        """Click the SMS send button and wait for a real countdown/CAPTCHA/error signal."""
+    def login_send_code(self, *, timeout: float = 5.0, poll_interval: float = 0.4) -> dict[str, Any]:
+        """Click the SMS send button (preferring ``#anchor-get-code``) and poll for CAPTCHA/countdown/error."""
         cap = self._capture()
         if cap is None or not cap.connected():
             return self._login_stopped("browser_not_running", "无头浏览器未启动")
@@ -1225,11 +1388,23 @@ class KuroCloudManager:
         if maint:
             raise ServerMaintenanceError("检测到云游戏服务器正在维护", detail=maint)
 
-        frames, _ = self._eval_frames(cap, _CLICK_SEND_CODE_JS)
-        clicked = any(
-            isinstance(frame.get("result"), dict) and frame["result"].get("clicked")
-            for frame in frames
-        )
+        clicked = False
+        click_fn = getattr(cap, "find_frame_and_click", None)
+        if callable(click_fn):
+            try:
+                native_res = click_fn(["#anchor-get-code"], prefer_url_substr=H5_SDK_FRAME_URL_HINT)
+            except Exception as e:
+                logger.debug("Native #anchor-get-code click failed: %s", e)
+                native_res = None
+            if isinstance(native_res, dict) and native_res.get("clicked"):
+                clicked = True
+
+        if not clicked:
+            frames, _ = self._eval_frames(cap, _CLICK_SEND_CODE_JS)
+            clicked = any(
+                isinstance(frame.get("result"), dict) and frame["result"].get("clicked")
+                for frame in frames
+            )
         if not clicked:
             return self._login_result(
                 False,
@@ -1544,7 +1719,7 @@ class KuroCloudManager:
         )
 
     def login_input_code(self, code: str) -> dict[str, Any]:
-        """Fill the visible SMS verification-code input across frames."""
+        """Fill the visible SMS verification-code input (preferring native fill on ``#anchor-code``)."""
         cap = self._capture()
         if cap is None or not cap.connected():
             return self._login_stopped("browser_not_running", "无头浏览器未启动")
@@ -1553,11 +1728,29 @@ class KuroCloudManager:
         if not re.fullmatch(r"\d{4,8}", code_clean):
             return self._login_result(False, False, "invalid_code", "验证码格式不正确（需4~8位数字）", state=self.state)
 
-        frames, _ = self._eval_frames(cap, _FILL_CODE_JS, code_clean)
-        filled = any(
-            isinstance(frame.get("result"), dict) and frame["result"].get("ok")
-            for frame in frames
-        )
+        filled = False
+        used_selector = ""
+        fill_fn = getattr(cap, "find_frame_and_fill", None)
+        if callable(fill_fn):
+            try:
+                native_res = fill_fn(
+                    ["#anchor-code", ".__sdk__verification-code"],
+                    code_clean,
+                    prefer_url_substr=H5_SDK_FRAME_URL_HINT,
+                )
+            except Exception as e:
+                logger.debug("Native #anchor-code fill failed: %s", e)
+                native_res = None
+            if isinstance(native_res, dict) and native_res.get("ok"):
+                filled = True
+                used_selector = str(native_res.get("selector") or "#anchor-code")
+
+        if not filled:
+            frames, _ = self._eval_frames(cap, _FILL_CODE_JS, code_clean)
+            filled = any(
+                isinstance(frame.get("result"), dict) and frame["result"].get("ok")
+                for frame in frames
+            )
         if not filled:
             return self._login_result(
                 False,
@@ -1566,7 +1759,7 @@ class KuroCloudManager:
                 "未找到验证码输入框，请查看实时画面手动输入",
                 state=self.state,
             )
-        return self._login_result(True, False, "code_filled", "已填入验证码", state=self.state)
+        return self._login_result(True, False, "code_filled", "已填入验证码", state=self.state, selector=used_selector)
 
     def login_submit(
         self,
@@ -1575,7 +1768,7 @@ class KuroCloudManager:
         timeout: float = 15.0,
         poll_interval: float = 0.5,
     ) -> dict[str, Any]:
-        """Tick agreement, submit login, and strictly wait for a logged-in state."""
+        """Ensure agreement is ticked, click ``#anchor-login``, and strictly wait for ``has_sdk_token`` + dialog close."""
         cap = self._capture()
         if cap is None or not cap.connected():
             return self._login_stopped("browser_not_running", "无头浏览器未启动")
@@ -1584,12 +1777,32 @@ class KuroCloudManager:
         if maint:
             raise ServerMaintenanceError("检测到云游戏服务器正在维护", detail=maint)
 
-        frames, _ = self._eval_frames(cap, _CLICK_LOGIN_SUBMIT_JS, {"agree": True})
-        clicked = any(
-            isinstance(frame.get("result"), dict)
-            and (frame["result"].get("clicked") or frame["result"].get("ok"))
-            for frame in frames
-        )
+        clicked = False
+        click_fn = getattr(cap, "find_frame_and_click", None)
+        if callable(click_fn):
+            try:
+                click_fn(
+                    ["#anchor-agreement"],
+                    prefer_url_substr=H5_SDK_FRAME_URL_HINT,
+                    only_if_unchecked=True,
+                )
+            except Exception as e:
+                logger.debug("Native #anchor-agreement check failed: %s", e)
+            try:
+                native_res = click_fn(["#anchor-login"], prefer_url_substr=H5_SDK_FRAME_URL_HINT)
+            except Exception as e:
+                logger.debug("Native #anchor-login click failed: %s", e)
+                native_res = None
+            if isinstance(native_res, dict) and native_res.get("clicked"):
+                clicked = True
+
+        if not clicked:
+            frames, _ = self._eval_frames(cap, _CLICK_LOGIN_SUBMIT_JS, {"agree": True})
+            clicked = any(
+                isinstance(frame.get("result"), dict)
+                and (frame["result"].get("clicked") or frame["result"].get("ok"))
+                for frame in frames
+            )
         if not clicked:
             return self._login_result(
                 False,
@@ -1617,6 +1830,8 @@ class KuroCloudManager:
                     captcha_required=True,
                     captcha=self._captcha_info(st),
                     error_message=st["error_message"],
+                    has_sdk_token=bool(st.get("has_sdk_token")),
+                    cuid=str(st.get("cuid") or ""),
                 )
             if st["error_message"]:
                 return self._login_result(
@@ -1626,6 +1841,8 @@ class KuroCloudManager:
                     f"登录失败：{st['error_message']}",
                     state=st["state"],
                     error_message=st["error_message"],
+                    has_sdk_token=bool(st.get("has_sdk_token")),
+                    cuid=str(st.get("cuid") or ""),
                 )
             if st["logged_in"]:
                 self.save_session_backup(account_tag)
@@ -1639,6 +1856,8 @@ class KuroCloudManager:
                     "logged_in",
                     "登录成功，登录态已持久化保存",
                     state=self.state,
+                    has_sdk_token=bool(st.get("has_sdk_token")),
+                    cuid=str(st.get("cuid") or ""),
                 )
             if time.monotonic() >= deadline:
                 break
@@ -1655,6 +1874,99 @@ class KuroCloudManager:
             sms_countdown=int(st.get("sms_countdown", 0)),
             error_message=st.get("error_message", ""),
             login_dialog_visible=bool(st.get("login_dialog_visible")),
+            has_sdk_token=bool(st.get("has_sdk_token")),
+            cuid=str(st.get("cuid") or ""),
+        )
+
+    def inject_session(
+        self,
+        sdk_login_info: dict[str, Any],
+        *,
+        kr_sdk_storage: dict[str, Any] | str | None = None,
+        account_tag: str = "default",
+        reload: bool = True,
+        verify_timeout: float = 8.0,
+        poll_interval: float = 0.5,
+    ) -> dict[str, Any]:
+        """Inject external Kuro H5 SDK login info into browser localStorage and strictly verify login."""
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return self._login_stopped("browser_not_running", "无头浏览器未启动")
+
+        if not isinstance(sdk_login_info, dict):
+            return self._login_result(False, False, "invalid_session", "sdk_login_info 必须为 JSON 对象", state=self.state)
+
+        token = str(sdk_login_info.get("token") or "").strip()
+        cuid = str(sdk_login_info.get("cuid") or "").strip()
+        if not token or not cuid:
+            return self._login_result(
+                False,
+                False,
+                "invalid_session",
+                "sdk_login_info 必须包含非空的 token 与 cuid",
+                state=self.state,
+            )
+
+        inject_fn = getattr(cap, "inject_kuro_session", None)
+        if not callable(inject_fn):
+            return self._login_result(
+                False,
+                False,
+                "inject_unavailable",
+                "当前浏览器后端不支持会话注入",
+                state=self.state,
+            )
+
+        normalized = dict(sdk_login_info)
+        normalized["token"] = token
+        normalized["cuid"] = cuid
+
+        inject_res = inject_fn(normalized, kr_sdk_storage=kr_sdk_storage, reload=bool(reload))
+        if not isinstance(inject_res, dict) or not inject_res.get("ok"):
+            return self._login_result(
+                False,
+                False,
+                "session_inject_failed",
+                "写入云游戏浏览器存储失败",
+                state=self.state,
+            )
+
+        deadline = time.monotonic() + max(0.0, float(verify_timeout))
+        st = self.inspect_login_state()
+        while True:
+            st = self.inspect_login_state()
+            if st["logged_in"] and st.get("has_sdk_token"):
+                self.save_session_backup(account_tag)
+                with self._lock:
+                    self.logged_in = True
+                    if self.state not in ("maintenance", "disconnected"):
+                        self.state = st["state"]
+                return self._login_result(
+                    True,
+                    True,
+                    "session_injected",
+                    "云游戏登录态注入并校验成功，已持久化保存",
+                    state=self.state,
+                    has_sdk_token=True,
+                    cuid=str(st.get("cuid") or cuid),
+                    reloaded=bool(inject_res.get("reloaded")),
+                    kr_sdk_written=bool(inject_res.get("kr_sdk_written")),
+                )
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(max(0.05, float(poll_interval)))
+
+        return self._login_result(
+            False,
+            False,
+            "session_inject_unverified",
+            "已写入登录态但页面校验未通过，请确认 token/cuid 有效或刷新页面查看",
+            state=st.get("state", self.state),
+            has_sdk_token=bool(st.get("has_sdk_token")),
+            cuid=str(st.get("cuid") or ""),
+            login_dialog_visible=bool(st.get("login_dialog_visible")),
+            reloaded=bool(inject_res.get("reloaded")),
+            kr_sdk_written=bool(inject_res.get("kr_sdk_written")),
         )
 
     def sms_send_code(self, phone: str) -> dict[str, Any]:

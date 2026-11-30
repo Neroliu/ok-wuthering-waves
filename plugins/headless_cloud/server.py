@@ -74,6 +74,7 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/cloudgame/login/captcha/interact": {"post": {"summary": "Interact with a captcha action"}},
             "/api/cloudgame/login/code/input": {"post": {"summary": "Input SMS login code"}},
             "/api/cloudgame/login/submit": {"post": {"summary": "Submit login and require logged-in state"}},
+            "/api/cloudgame/session/inject": {"post": {"summary": "Inject external Kuro H5 SDK sdkLoginInfo into browser storage and verify login"}},
             "/api/vision/test": {"post": {"summary": "Test OpenAI-compatible multimodal LLM connection"}},
             "/api/vision/locate": {"post": {"summary": "Locate template or prompt target via LLM vision"}},
             "/api/vision/analyze": {"post": {"summary": "Analyze current screen via LLM vision"}},
@@ -258,9 +259,10 @@ class HeadlessApiService:
                 res = self.runtime.cloud.login_status()
                 return 200, envelope(bool(res.get("ok", True)), res.get("message", "ok"), res)
             if m == "POST" and p == "/api/cloudgame/login/open":
-                timeout = float(payload.get("timeout", 5.0))
+                force = bool(payload.get("force", False))
+                timeout = float(payload.get("timeout", 8.0))
                 poll_interval = float(payload.get("poll_interval", 0.4))
-                res = self.runtime.cloud.login_open(timeout=timeout, poll_interval=poll_interval)
+                res = self.runtime.cloud.login_open(force=force, timeout=timeout, poll_interval=poll_interval)
                 return (200 if res.get("ok") else 400), envelope(
                     bool(res.get("ok")), res.get("message", ""), res
                 )
@@ -310,6 +312,37 @@ class HeadlessApiService:
                 if ok:
                     return 200, envelope(True, res.get("message", "ok"), res)
                 return 400, envelope(False, res.get("message", "登录未成功"), res)
+            if m == "POST" and p == "/api/cloudgame/session/inject":
+                tag = payload.get("account_tag") or (self.runtime.settings_store.get().get("cloud") or {}).get(
+                    "account_tag", "default"
+                )
+                if bool(payload.get("auto_start", False)):
+                    self.runtime.ensure_browser_started(account_tag=tag)
+                raw_info = payload.get("sdk_login_info") or payload.get("sdkLoginInfo")
+                if isinstance(raw_info, dict):
+                    sdk_info = dict(raw_info)
+                else:
+                    sdk_info = {
+                        k: payload[k]
+                        for k in ("token", "cuid", "phone", "sdk_openid", "userId", "uid", "username", "nickname")
+                        if k in payload and payload[k] is not None
+                    }
+                kr_sdk = payload.get("kr_sdk_storage")
+                if kr_sdk is None:
+                    kr_sdk = payload.get("__KrSDK__")
+                reload_page = bool(payload.get("reload", True))
+                verify_timeout = float(payload.get("verify_timeout", 8.0))
+                poll_interval = float(payload.get("poll_interval", 0.5))
+                res = self.runtime.cloud.inject_session(
+                    sdk_info,
+                    kr_sdk_storage=kr_sdk,
+                    account_tag=tag,
+                    reload=reload_page,
+                    verify_timeout=verify_timeout,
+                    poll_interval=poll_interval,
+                )
+                ok = bool(res.get("ok")) and bool(res.get("logged_in"))
+                return (200 if ok else 400), envelope(ok, res.get("message", ""), res)
 
             # Multimodal LLM vision
             if m == "POST" and p == "/api/vision/test":
