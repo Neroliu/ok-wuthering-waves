@@ -37,6 +37,7 @@ from plugins.headless_cloud.hooks import install_hooks, uninstall_hooks
 from plugins.headless_cloud.kuro_cloud import KuroCloudManager
 from plugins.headless_cloud.llm_vision import LlmVision
 from plugins.headless_cloud.notifier import CloudNotifier
+from plugins.headless_cloud.task_catalog import TaskCatalog
 from plugins.headless_cloud.win32_compat import install_win32_compat, release_posix_mutex
 
 logger = logging.getLogger("headless_cloud.runtime")
@@ -97,9 +98,11 @@ class HeadlessRuntime:
     ):
         self.configs_dir = Path(configs_dir)
         self.logs_dir = Path(logs_dir)
+        self.repo_root = Path(__file__).resolve().parents[2]
         self.settings_store = PluginSettingsStore(path=settings_path)
         self.notifier = CloudNotifier(self.settings_store.get().get("notify"))
         self.llm_vision = LlmVision.from_dict(self.settings_store.get().get("llm_vision") or {})
+        self.catalog = TaskCatalog(repo_root=self.repo_root, configs_dir=self.configs_dir)
 
         self.exit_event = threading.Event()
         self._task_stop_event = threading.Event()
@@ -120,7 +123,9 @@ class HeadlessRuntime:
         self.task_status: dict[str, Any] = {
             "running": False,
             "current_task": None,
+            "current_task_name": None,
             "queue": [],
+            "queue_names": [],
             "last_result": None,
             "last_exit_code": EXIT_OK,
             "last_error": "",
@@ -298,47 +303,37 @@ class HeadlessRuntime:
                 except Exception:
                     pass
 
-    # ── Task execution ──
+    # ── Task execution & structured Chinese task/global config ──
 
     def list_tasks(self) -> list[dict[str, Any]]:
-        """List available OK-WW tasks (reads from OK executor if loaded, else config.py)."""
-        if self._ok_instance is not None:
-            ex = self._ok_instance.task_executor
-            out = []
-            for kind, collection in (("onetime", ex.onetime_tasks), ("trigger", ex.trigger_tasks)):
-                for idx, t in enumerate(collection, 1):
-                    out.append({
-                        "index": idx,
-                        "kind": kind,
-                        "class_name": t.__class__.__name__,
-                        "module": t.__class__.__module__,
-                        "name": getattr(t, "name", t.__class__.__name__),
-                        "description": getattr(t, "description", ""),
-                        "enabled": bool(getattr(t, "enabled", False)),
-                    })
-            return out
+        """List available OK-WW tasks with official Simplified Chinese names and config metadata."""
+        return self.catalog.list_tasks(ok_inst=self._ok_instance)
 
-        # Fast path before OK is initialized: inspect upstream config.py directly
-        try:
-            from config import config as upstream_config
+    def get_task_config(self, task_id: str | int) -> dict[str, Any]:
+        return self.catalog.get_task_config_detail(task_id, ok_inst=self._ok_instance)
 
-            out = []
-            for kind, key in (("onetime", "onetime_tasks"), ("trigger", "trigger_tasks")):
-                for idx, item in enumerate(upstream_config.get(key) or [], 1):
-                    mod, cls_name = item[0], item[1]
-                    out.append({
-                        "index": idx,
-                        "kind": kind,
-                        "class_name": cls_name,
-                        "module": mod,
-                        "name": cls_name,
-                        "description": "",
-                        "enabled": False,
-                    })
-            return out
-        except Exception as e:
-            logger.debug("Failed to list tasks from config.py: %s", e)
-            return []
+    def update_task_config(self, task_id: str | int, patch: dict[str, Any]) -> dict[str, Any]:
+        return self.catalog.update_task_config(task_id, patch, ok_inst=self._ok_instance)
+
+    def reset_task_config(self, task_id: str | int) -> dict[str, Any]:
+        return self.catalog.reset_task_config(task_id, ok_inst=self._ok_instance)
+
+    def list_global_configs(self) -> list[dict[str, Any]]:
+        return self.catalog.list_global_configs(ok_inst=self._ok_instance)
+
+    def update_global_config(self, name: str, patch: dict[str, Any]) -> dict[str, Any]:
+        return self.catalog.update_global_config(name, patch, ok_inst=self._ok_instance)
+
+    def _resolve_task_selectors(self, tasks: list[str | int]) -> list[tuple[str, str]]:
+        """Map user task selectors (Chinese name / class_name / index) to (class_name, zh_name)."""
+        resolved: list[tuple[str, str]] = []
+        for item in tasks:
+            try:
+                entry = self.catalog.resolve_task_entry(item, ok_inst=self._ok_instance)
+                resolved.append((entry["class_name"], entry["name"]))
+            except ValueError:
+                resolved.append((str(item), str(item)))
+        return resolved
 
     def run_tasks_async(
         self,
@@ -348,6 +343,9 @@ class HeadlessRuntime:
         exit_browser_after: bool = False,
         notify: bool = True,
     ) -> dict[str, Any]:
+        pairs = self._resolve_task_selectors(tasks)
+        class_names = [p[0] for p in pairs]
+        zh_names = [p[1] for p in pairs]
         with self._task_lock:
             if self.task_status["running"]:
                 return {"started": False, "message": "已有任务正在运行中"}
@@ -355,7 +353,9 @@ class HeadlessRuntime:
             self.task_status.update({
                 "running": True,
                 "current_task": None,
-                "queue": [str(t) for t in tasks],
+                "current_task_name": None,
+                "queue": class_names,
+                "queue_names": zh_names,
                 "last_result": None,
                 "last_error": "",
                 "started_at": datetime.now().isoformat(timespec="seconds"),
@@ -363,12 +363,17 @@ class HeadlessRuntime:
             })
             self._task_thread = threading.Thread(
                 target=self._run_tasks_worker,
-                args=(list(tasks), account_tag, exit_browser_after, notify),
+                args=(pairs, account_tag, exit_browser_after, notify),
                 daemon=True,
                 name="HeadlessTaskWorker",
             )
             self._task_thread.start()
-            return {"started": True, "queue": [str(t) for t in tasks]}
+            return {
+                "started": True,
+                "queue": class_names,
+                "queue_names": zh_names,
+                "message": f"已启动任务：{'、'.join(zh_names)}",
+            }
 
     def run_tasks_blocking(
         self,
@@ -379,21 +384,24 @@ class HeadlessRuntime:
         notify: bool = True,
     ) -> int:
         """Run one or more tasks synchronously and return a standardized CLI exit code."""
+        pairs = self._resolve_task_selectors(tasks)
         self._task_stop_event.clear()
         self.task_status.update({
             "running": True,
             "current_task": None,
-            "queue": [str(t) for t in tasks],
+            "current_task_name": None,
+            "queue": [p[0] for p in pairs],
+            "queue_names": [p[1] for p in pairs],
             "last_result": None,
             "last_error": "",
             "started_at": datetime.now().isoformat(timespec="seconds"),
             "finished_at": None,
         })
-        return self._run_tasks_worker(list(tasks), account_tag, exit_browser_after, notify)
+        return self._run_tasks_worker(pairs, account_tag, exit_browser_after, notify)
 
     def _run_tasks_worker(
         self,
-        tasks: list[str | int],
+        task_pairs: list[tuple[str, str]],
         account_tag: str | None,
         exit_browser_after: bool,
         notify: bool,
@@ -407,18 +415,19 @@ class HeadlessRuntime:
                 raise RuntimeError(enter_res.get("message") or "未能进入云游戏")
 
             ok_inst = self.ensure_ok_initialized()
-            for task_selector in tasks:
+            for task_selector, zh_name in task_pairs:
                 if self._task_stop_event.is_set() or self.exit_event.is_set():
                     break
                 if self.cloud.state == "maintenance":
                     return EXIT_MAINTENANCE
                 self.llm_vision.reset_task_budget()
-                self.task_status["current_task"] = str(task_selector)
-                logger.info("Starting OK-WW task: %s", task_selector)
+                self.task_status["current_task"] = task_selector
+                self.task_status["current_task_name"] = zh_name
+                logger.info("Starting OK-WW task: %s (%s)", zh_name, task_selector)
                 self._execute_single_ok_task(ok_inst, task_selector)
                 if self.cloud.state == "maintenance":
                     return EXIT_MAINTENANCE
-                logger.info("Finished OK-WW task: %s", task_selector)
+                logger.info("Finished OK-WW task: %s (%s)", zh_name, task_selector)
 
             if self.cloud.state == "maintenance":
                 return EXIT_MAINTENANCE
@@ -426,6 +435,7 @@ class HeadlessRuntime:
             self.task_status.update({
                 "running": False,
                 "current_task": None,
+                "current_task_name": None,
                 "last_result": "success",
                 "last_exit_code": EXIT_OK,
                 "finished_at": datetime.now().isoformat(timespec="seconds"),
@@ -434,7 +444,7 @@ class HeadlessRuntime:
                 self.notifier.notify(
                     "task_finish",
                     "OK-WW 云游戏任务已完成",
-                    f"已完成任务：{', '.join(str(t) for t in tasks)}",
+                    f"已完成任务：{'、'.join(p[1] for p in task_pairs)}",
                     account_tag=tag,
                 )
         except ServerMaintenanceError as err:
@@ -446,6 +456,7 @@ class HeadlessRuntime:
             self.task_status.update({
                 "running": False,
                 "current_task": None,
+                "current_task_name": None,
                 "last_result": "login_required",
                 "last_exit_code": EXIT_LOGIN_REQUIRED,
                 "last_error": str(err),
@@ -464,6 +475,7 @@ class HeadlessRuntime:
             self.task_status.update({
                 "running": False,
                 "current_task": None,
+                "current_task_name": None,
                 "last_result": "error",
                 "last_exit_code": EXIT_ERROR,
                 "last_error": str(err),

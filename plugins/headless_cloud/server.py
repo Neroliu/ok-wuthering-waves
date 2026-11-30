@@ -41,9 +41,16 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/health": {"get": {"summary": "Health check (unauthenticated)"}},
             "/api/auth": {"post": {"summary": "Verify access token"}},
             "/api/app/system-info": {"get": {"summary": "System, cloud, task, and LLM vision status"}},
-            "/api/tasks": {"get": {"summary": "List available OK-WW tasks"}},
-            "/api/task/run": {"post": {"summary": "Run one or more OK-WW tasks"}},
-            "/api/task/single": {"post": {"summary": "Run a single OK-WW task"}},
+            "/api/tasks": {"get": {"summary": "List available OK-WW tasks (Chinese names & config counts)"}},
+            "/api/tasks/{task_id}/config": {
+                "get": {"summary": "Get full Chinese task config schema & values (supports DailyTask or 每日任务)"},
+                "put": {"summary": "Update task config (accepts English keys or Chinese labels/values)"},
+            },
+            "/api/tasks/{task_id}/config/reset": {"post": {"summary": "Reset a task config to defaults"}},
+            "/api/global-configs": {"get": {"summary": "List OK-WW global configs (游戏快捷键 / 角色配置 / 月卡配置)"}},
+            "/api/global-configs/{name}": {"put": {"summary": "Update a global config"}},
+            "/api/task/run": {"post": {"summary": "Run one or more OK-WW tasks (supports Chinese or English names)"}},
+            "/api/task/single": {"post": {"summary": "Run a single OK-WW task (supports Chinese or English names)"}},
             "/api/task/stop": {"post": {"summary": "Stop running tasks"}},
             "/api/task/status": {"get": {"summary": "Get task execution status"}},
             "/api/backend/restart": {"post": {"summary": "Restart headless browser"}},
@@ -129,9 +136,33 @@ class HeadlessApiService:
             if m == "GET" and p == "/api/app/system-info":
                 return 200, envelope(True, "ok", self.runtime.get_system_info())
 
-            # Tasks
+            # Tasks & structured Chinese task/global configs
             if m == "GET" and p == "/api/tasks":
                 return 200, envelope(True, "ok", self.runtime.list_tasks())
+            if p.startswith("/api/tasks/"):
+                from urllib.parse import unquote
+
+                rest = p[len("/api/tasks/"):]
+                if m == "POST" and rest.endswith("/config/reset"):
+                    task_id = unquote(rest[:-len("/config/reset")])
+                    data = self.runtime.reset_task_config(task_id)
+                    return 200, envelope(True, f"已重置任务配置：{data['name']}", data)
+                if rest.endswith("/config"):
+                    task_id = unquote(rest[:-len("/config")])
+                    if m == "GET":
+                        data = self.runtime.get_task_config(task_id)
+                        return 200, envelope(True, "ok", data)
+                    if m == "PUT":
+                        data = self.runtime.update_task_config(task_id, payload)
+                        return 200, envelope(True, f"已保存任务配置：{data['name']}", data)
+            if m == "GET" and p == "/api/global-configs":
+                return 200, envelope(True, "ok", self.runtime.list_global_configs())
+            if m == "PUT" and p.startswith("/api/global-configs/"):
+                from urllib.parse import unquote
+
+                cfg_key = unquote(p[len("/api/global-configs/"):])
+                data = self.runtime.update_global_config(cfg_key, payload)
+                return 200, envelope(True, f"已保存全局配置：{data['name']}", data)
             if m == "GET" and p == "/api/task/status":
                 return 200, envelope(True, "ok", dict(self.runtime.task_status))
             if m == "POST" and p == "/api/task/run":

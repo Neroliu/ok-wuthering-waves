@@ -71,11 +71,35 @@ curl http://127.0.0.1:5074/api/health
 # 查看系统、云游戏、维护与任务状态
 curl -H "Authorization: Bearer change-me" http://127.0.0.1:5074/api/app/system-info
 
-# 启动单个任务（例如 DailyTask）
+# 启动单个任务（支持中文名如“每日任务”或类名 DailyTask）
 curl -X POST http://127.0.0.1:5074/api/task/single \
   -H "Authorization: Bearer change-me" \
   -H "Content-Type: application/json" \
-  -d '{"task": "DailyTask", "exit_browser_after": true}'
+  -d '{"task": "每日任务", "exit_browser_after": true}'
+
+# 查看所有任务列表（返回官方中文名称、说明、分组与配置项数量）
+curl -H "Authorization: Bearer change-me" http://127.0.0.1:5074/api/tasks
+
+# 获取“每日任务”完整中文配置项（含字段类型、下拉/多选中文选项、联动显隐规则与当前值）
+curl -H "Authorization: Bearer change-me" http://127.0.0.1:5074/api/tasks/DailyTask/config
+
+# 修改“每日任务”配置（同时支持中文键/值或原始英文键/值，修改会同步写入 configs/DailyTask.json）
+curl -X PUT http://127.0.0.1:5074/api/tasks/DailyTask/config \
+  -H "Authorization: Bearer change-me" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "刷什么": "凝素领域",
+    "刷第几个凝素领域(F2列表)": 2,
+    "使用梦魇巢穴获取日常声骸": true,
+    "每日任务后运行的附加任务": ["检查每周乐园", "自动刷所有梦魇巢穴"]
+  }'
+
+# 查看与修改全局配置（游戏快捷键 / 角色设置 / 小月卡设置）
+curl -H "Authorization: Bearer change-me" http://127.0.0.1:5074/api/global-configs
+curl -X PUT http://127.0.0.1:5074/api/global-configs/Monthly%20Card%20Config \
+  -H "Authorization: Bearer change-me" \
+  -H "Content-Type: application/json" \
+  -d '{"是否检查月卡": true, "月卡时间": 4}'
 
 # 停止任务
 curl -X POST -H "Authorization: Bearer change-me" http://127.0.0.1:5074/api/task/stop

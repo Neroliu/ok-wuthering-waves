@@ -26,7 +26,7 @@
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
       padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--border);
     }
-    header h1 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 10px; }
+    header h1 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .pill {
       display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
       background: var(--panel-2); border: 1px solid var(--border);
@@ -36,10 +36,10 @@
     .pill.err { color: var(--err); border-color: var(--err); }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .layout {
-      display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(340px, 1fr); gap: 14px;
-      padding: 14px; max-width: 1700px; margin: 0 auto;
+      display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(380px, 1.05fr); gap: 14px;
+      padding: 14px; max-width: 1760px; margin: 0 auto;
     }
-    @media (max-width: 1080px) { .layout { grid-template-columns: 1fr; } }
+    @media (max-width: 1120px) { .layout { grid-template-columns: 1fr; } }
     .card {
       background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
       display: flex; flex-direction: column; gap: 10px;
@@ -58,18 +58,19 @@
     }
     button {
       background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-      padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px;
+      padding: 6px 11px; border-radius: 6px; cursor: pointer; font-size: 13px;
     }
     button:hover { border-color: var(--accent); }
     button.primary { background: var(--accent); color: #071321; border-color: var(--accent); font-weight: 600; }
     button.danger { background: rgba(240,90,101,0.16); color: #ff8e96; border-color: var(--err); }
+    button.small { padding: 4px 8px; font-size: 12px; }
     input, select, textarea {
       background: #0d131d; color: var(--text); border: 1px solid var(--border);
       border-radius: 6px; padding: 6px 8px; font-size: 13px; width: 100%;
     }
-    textarea { min-height: 70px; font-family: monospace; }
+    textarea { min-height: 68px; font-family: monospace; }
     label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 3px; }
-    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; flex-wrap: wrap; }
     .tabs button.active { background: var(--accent); color: #071321; border-color: var(--accent); font-weight: 600; }
     .tab-pane { display: none; flex-direction: column; gap: 10px; }
     .tab-pane.active { display: flex; }
@@ -78,9 +79,30 @@
       border: 1px solid var(--err); color: #ffb3b8; display: none;
     }
     .banner.show { display: block; }
-    .tasks-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 6px; }
+    .task-list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; padding-right: 2px; }
+    .task-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 9px; border-radius: 7px; background: #121925; border: 1px solid var(--border);
+    }
+    .task-item-info { min-width: 0; flex: 1; }
+    .task-item-title { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .task-item-desc { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+    .cfg-form { display: flex; flex-direction: column; gap: 10px; max-height: 440px; overflow-y: auto; padding-right: 4px; }
+    .cfg-field {
+      padding: 8px 10px; border-radius: 7px; background: #121925; border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .cfg-field.hidden { display: none; }
+    .cfg-field-title { font-size: 13px; font-weight: 600; color: var(--text); }
+    .cfg-field-desc { font-size: 11px; color: var(--muted); line-height: 1.4; }
+    .multi-opts { display: flex; flex-direction: column; gap: 5px; margin-top: 2px; }
+    .multi-opt {
+      display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--text);
+      margin: 0; cursor: pointer;
+    }
+    .multi-opt input { width: auto; margin: 0; }
     .logs {
-      height: 210px; overflow-y: auto; background: #0a0e16; border: 1px solid var(--border);
+      height: 205px; overflow-y: auto; background: #0a0e16; border: 1px solid var(--border);
       border-radius: 8px; padding: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-all;
     }
@@ -106,7 +128,7 @@
   </header>
 
   <div class="layout">
-    <!-- Left: Interactive live screen + remote controls -->
+    <!-- Left: Interactive live screen + remote controls + SSE logs -->
     <div class="card">
       <div class="row" style="justify-content:space-between;">
         <div class="row">
@@ -144,21 +166,22 @@
       <div>
         <div class="row" style="justify-content:space-between;margin-bottom:4px;">
           <span style="font-size:12px;color:var(--muted);">实时日志 (SSE)</span>
-          <button onclick="document.getElementById('logBox').textContent=''" style="padding:2px 8px;font-size:12px;">清空</button>
+          <button onclick="document.getElementById('logBox').textContent=''" class="small">清空</button>
         </div>
         <div id="logBox" class="logs"></div>
       </div>
     </div>
 
-    <!-- Right: Login / Tasks / LLM Vision / Notify & Schedule -->
+    <!-- Right: Login & Tasks / Task Config / LLM Vision / Notify & Schedule -->
     <div class="card">
       <div class="tabs">
-        <button class="active" onclick="switchTab('tabMain', this)">登录 & 任务</button>
-        <button onclick="switchTab('tabVision', this)">LLM 增强识图</button>
-        <button onclick="switchTab('tabConfig', this)">维护 / 通知 / 定时</button>
+        <button class="active" data-tab="tabMain" onclick="switchTab('tabMain', this)">登录 & 任务</button>
+        <button data-tab="tabTaskCfg" onclick="switchTab('tabTaskCfg', this)">任务配置</button>
+        <button data-tab="tabVision" onclick="switchTab('tabVision', this)">LLM 识图</button>
+        <button data-tab="tabConfig" onclick="switchTab('tabConfig', this)">维护 / 通知 / 定时</button>
       </div>
 
-      <!-- Tab 1: SMS Login & Tasks -->
+      <!-- Tab 1: SMS Login & Chinese Task Launcher -->
       <div id="tabMain" class="tab-pane active">
         <div style="font-weight:600;">手机号验证码登录（登录态自动持久化）</div>
         <div class="grid2">
@@ -185,13 +208,31 @@
         <hr style="border:0;border-top:1px solid var(--border);width:100%;" />
 
         <div class="row" style="justify-content:space-between;">
-          <span style="font-weight:600;">OK-WW 任务控制</span>
-          <button class="danger" onclick="apiPost('/api/task/stop')">停止当前任务</button>
+          <span style="font-weight:600;">OK-WW 任务列表（中文）</span>
+          <button class="danger small" onclick="apiPost('/api/task/stop')">停止当前任务</button>
         </div>
-        <div id="tasksGrid" class="tasks-grid"></div>
+        <div id="tasksList" class="task-list"></div>
       </div>
 
-      <!-- Tab 2: LLM Vision -->
+      <!-- Tab 2: Dynamic Chinese Task & Global Config Editor -->
+      <div id="tabTaskCfg" class="tab-pane">
+        <div class="row">
+          <div style="flex:1;min-width:180px;">
+            <label>选择要配置的任务或全局设置</label>
+            <select id="cfgTargetSelect" onchange="loadSelectedConfig()"></select>
+          </div>
+          <button style="margin-top:16px;" onclick="loadSelectedConfig()">刷新</button>
+        </div>
+        <div id="cfgTargetDesc" style="font-size:12px;color:var(--muted);"></div>
+        <div id="cfgForm" class="cfg-form"></div>
+        <div class="row" id="cfgActions">
+          <button class="primary" onclick="saveSelectedConfig()">保存配置</button>
+          <button id="cfgResetBtn" onclick="resetSelectedConfig()">恢复默认</button>
+          <button id="cfgRunBtn" onclick="runSelectedTask()">保存并运行此任务</button>
+        </div>
+      </div>
+
+      <!-- Tab 3: LLM Vision -->
       <div id="tabVision" class="tab-pane">
         <div class="row">
           <label style="margin:0;display:flex;align-items:center;gap:6px;color:var(--text);">
@@ -242,7 +283,7 @@
         <pre id="visionOut" style="background:#0a0e16;padding:8px;border-radius:6px;font-size:12px;margin:0;max-height:140px;overflow:auto;"></pre>
       </div>
 
-      <!-- Tab 3: Maintenance, Notify & Scheduler -->
+      <!-- Tab 4: Maintenance, Notify & Scheduler -->
       <div id="tabConfig" class="tab-pane">
         <div style="font-weight:600;">服务器维护自动退出 & 通知</div>
         <div class="row">
@@ -295,7 +336,7 @@
           </div>
         </div>
         <div>
-          <label>定时任务列表 (英文逗号分隔)</label>
+          <label>定时任务列表 (英文逗号分隔，支持中文名如“每日任务”或 DailyTask)</label>
           <input id="schedTasks" value="DailyTask" />
         </div>
         <button class="primary" onclick="saveSchedulerSettings()">保存定时调度</button>
@@ -313,6 +354,9 @@
     let dragStart = null;
     let sseSource = null;
     let lastCloudConnected = false;
+    let allTasks = [];
+    let globalConfigs = [];
+    let activeCfgDetail = null; // { mode: 'task'|'global', id, fields, values }
 
     function currentAccountTag() {
       return document.getElementById('accountTag').value.trim() || 'default';
@@ -358,7 +402,7 @@
       if (data.success) toast(data.message || '操作成功');
       fastRefreshUntil = Date.now() + 5000;
       refreshStatus();
-      refreshScreen();
+      if (lastCloudConnected) refreshScreen();
       return data;
     }
 
@@ -376,7 +420,11 @@
       document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
       document.querySelectorAll('.tabs button').forEach(b => b.classList.remove('active'));
       document.getElementById(id).classList.add('active');
-      btn.classList.add('active');
+      if (btn) btn.classList.add('active');
+      else {
+        const match = document.querySelector(`.tabs button[data-tab="${id}"]`);
+        if (match) match.classList.add('active');
+      }
     }
 
     function mapCoords(ev) {
@@ -447,24 +495,313 @@
 
     async function verifySms() {
       const code = document.getElementById('smsCodeInput').value.trim();
-      const account_tag = document.getElementById('accountTag').value.trim() || 'default';
-      await apiPost('/api/cloudgame/sms/verify', { code, account_tag });
+      await apiPost('/api/cloudgame/sms/verify', { code, account_tag: currentAccountTag() });
     }
 
-    async function loadTasks() {
-      const res = await apiFetch('/api/tasks');
-      if (!res.success) return;
-      const grid = document.getElementById('tasksGrid');
-      grid.innerHTML = '';
-      for (const t of (res.data || []).filter(x => x.kind === 'onetime')) {
-        const b = document.createElement('button');
-        b.textContent = t.class_name;
-        b.title = t.name;
-        b.onclick = () => apiPost('/api/task/single', {
+    async function loadTasksAndConfigs() {
+      const [tasksRes, globalRes] = await Promise.all([
+        apiFetch('/api/tasks'),
+        apiFetch('/api/global-configs'),
+      ]);
+      if (tasksRes.success) allTasks = tasksRes.data || [];
+      if (globalRes.success) globalConfigs = globalRes.data || [];
+      renderTaskList();
+      populateConfigSelector();
+      await loadSelectedConfig();
+    }
+
+    function renderTaskList() {
+      const list = document.getElementById('tasksList');
+      list.innerHTML = '';
+      for (const t of allTasks.filter(x => x.kind === 'onetime' && x.visible !== false)) {
+        const item = document.createElement('div');
+        item.className = 'task-item';
+
+        const info = document.createElement('div');
+        info.className = 'task-item-info';
+        const title = document.createElement('div');
+        title.className = 'task-item-title';
+        title.textContent = t.name;
+        title.title = `${t.name} (${t.class_name})`;
+        info.appendChild(title);
+        if (t.description) {
+          const desc = document.createElement('div');
+          desc.className = 'task-item-desc';
+          desc.textContent = t.description;
+          desc.title = t.description;
+          info.appendChild(desc);
+        }
+
+        const actions = document.createElement('div');
+        actions.className = 'row';
+        actions.style.flexWrap = 'nowrap';
+        if (t.has_config) {
+          const cfgBtn = document.createElement('button');
+          cfgBtn.className = 'small';
+          cfgBtn.textContent = `⚙ 配置(${t.config_count})`;
+          cfgBtn.onclick = () => openTaskConfig(t.class_name);
+          actions.appendChild(cfgBtn);
+        }
+        const runBtn = document.createElement('button');
+        runBtn.className = 'small primary';
+        runBtn.textContent = '运行';
+        runBtn.onclick = () => apiPost('/api/task/single', {
           task: t.class_name,
-          account_tag: document.getElementById('accountTag').value.trim() || 'default'
+          account_tag: currentAccountTag(),
         });
-        grid.appendChild(b);
+        actions.appendChild(runBtn);
+
+        item.appendChild(info);
+        item.appendChild(actions);
+        list.appendChild(item);
+      }
+    }
+
+    function populateConfigSelector() {
+      const sel = document.getElementById('cfgTargetSelect');
+      const prev = sel.value;
+      sel.innerHTML = '';
+
+      const grpTasks = document.createElement('optgroup');
+      grpTasks.label = '任务配置';
+      for (const t of allTasks.filter(x => x.has_config)) {
+        const opt = document.createElement('option');
+        opt.value = 'task:' + t.class_name;
+        opt.textContent = `${t.name}（${t.config_count} 项）`;
+        grpTasks.appendChild(opt);
+      }
+      sel.appendChild(grpTasks);
+
+      if (globalConfigs.length) {
+        const grpGlobal = document.createElement('optgroup');
+        grpGlobal.label = '全局游戏配置';
+        for (const g of globalConfigs) {
+          const opt = document.createElement('option');
+          opt.value = 'global:' + g.key;
+          opt.textContent = `🔧 ${g.name}（${(g.fields || []).length} 项）`;
+          grpGlobal.appendChild(opt);
+        }
+        sel.appendChild(grpGlobal);
+      }
+
+      if (prev && Array.from(sel.options).some(o => o.value === prev)) {
+        sel.value = prev;
+      } else if (Array.from(sel.options).some(o => o.value === 'task:DailyTask')) {
+        sel.value = 'task:DailyTask';
+      }
+    }
+
+    function openTaskConfig(className) {
+      const sel = document.getElementById('cfgTargetSelect');
+      sel.value = 'task:' + className;
+      switchTab('tabTaskCfg');
+      loadSelectedConfig();
+    }
+
+    async function loadSelectedConfig() {
+      const rawVal = document.getElementById('cfgTargetSelect').value;
+      if (!rawVal) return;
+      const [mode, ...rest] = rawVal.split(':');
+      const id = rest.join(':');
+      const descEl = document.getElementById('cfgTargetDesc');
+      const resetBtn = document.getElementById('cfgResetBtn');
+      const runBtn = document.getElementById('cfgRunBtn');
+
+      if (mode === 'task') {
+        const res = await apiFetch('/api/tasks/' + encodeURIComponent(id) + '/config');
+        if (!res.success) return;
+        const d = res.data;
+        activeCfgDetail = { mode: 'task', id: d.class_name, name: d.name, fields: d.fields || [], values: { ...(d.config || {}) } };
+        descEl.textContent = d.description || `${d.name} (${d.class_name})`;
+        resetBtn.style.display = '';
+        runBtn.style.display = d.kind === 'onetime' ? '' : 'none';
+      } else {
+        const res = await apiFetch('/api/global-configs');
+        if (!res.success) return;
+        globalConfigs = res.data || [];
+        const g = globalConfigs.find(x => x.key === id);
+        if (!g) return;
+        activeCfgDetail = { mode: 'global', id: g.key, name: g.name, fields: g.fields || [], values: { ...(g.config || {}) } };
+        descEl.textContent = g.description || g.name;
+        resetBtn.style.display = 'none';
+        runBtn.style.display = 'none';
+      }
+      renderDynamicConfigForm();
+    }
+
+    function computeFieldVisible(fieldKey, fields, values) {
+      for (const f of fields) {
+        if (!f.sub_configs) continue;
+        const allControlled = new Set();
+        for (const list of Object.values(f.sub_configs)) {
+          for (const k of list) allControlled.add(k);
+        }
+        if (allControlled.has(fieldKey)) {
+          if (!computeFieldVisible(f.key, fields, values)) return false;
+          const parentVal = values[f.key];
+          const active = new Set();
+          if (Array.isArray(parentVal)) {
+            for (const choice of parentVal) {
+              for (const k of (f.sub_configs[String(choice)] || [])) active.add(k);
+            }
+          } else {
+            for (const k of (f.sub_configs[String(parentVal)] || [])) active.add(k);
+          }
+          if (!active.has(fieldKey)) return false;
+        }
+      }
+      return true;
+    }
+
+    function updateDynamicVisibility() {
+      if (!activeCfgDetail) return;
+      const { fields, values } = activeCfgDetail;
+      for (const f of fields) {
+        const el = document.querySelector(`.cfg-field[data-key="${CSS.escape(f.key)}"]`);
+        if (!el) continue;
+        const vis = computeFieldVisible(f.key, fields, values);
+        el.classList.toggle('hidden', !vis);
+      }
+    }
+
+    function renderDynamicConfigForm() {
+      const form = document.getElementById('cfgForm');
+      form.innerHTML = '';
+      if (!activeCfgDetail || !activeCfgDetail.fields.length) {
+        form.innerHTML = '<div style="color:var(--muted);font-size:13px;">该任务暂无可配置项</div>';
+        return;
+      }
+      const { fields, values } = activeCfgDetail;
+
+      for (const f of fields) {
+        const wrap = document.createElement('div');
+        wrap.className = 'cfg-field';
+        wrap.dataset.key = f.key;
+
+        if (f.kind === 'boolean') {
+          const lbl = document.createElement('label');
+          lbl.className = 'multi-opt';
+          const chk = document.createElement('input');
+          chk.type = 'checkbox';
+          chk.checked = !!values[f.key];
+          chk.onchange = () => { values[f.key] = chk.checked; updateDynamicVisibility(); };
+          const span = document.createElement('span');
+          span.className = 'cfg-field-title';
+          span.textContent = f.label;
+          lbl.appendChild(chk);
+          lbl.appendChild(span);
+          wrap.appendChild(lbl);
+        } else {
+          const title = document.createElement('div');
+          title.className = 'cfg-field-title';
+          title.textContent = f.label;
+          wrap.appendChild(title);
+
+          if (f.kind === 'select' && Array.isArray(f.options)) {
+            const sel = document.createElement('select');
+            for (const opt of f.options) {
+              const o = document.createElement('option');
+              o.value = String(opt.value);
+              o.textContent = opt.label;
+              if (String(values[f.key]) === String(opt.value)) o.selected = true;
+              sel.appendChild(o);
+            }
+            sel.onchange = () => { values[f.key] = sel.value; updateDynamicVisibility(); };
+            wrap.appendChild(sel);
+          } else if (f.kind === 'multi_selection' && Array.isArray(f.options)) {
+            const box = document.createElement('div');
+            box.className = 'multi-opts';
+            const selected = new Set(Array.isArray(values[f.key]) ? values[f.key] : []);
+            for (const opt of f.options) {
+              const lbl = document.createElement('label');
+              lbl.className = 'multi-opt';
+              const chk = document.createElement('input');
+              chk.type = 'checkbox';
+              chk.checked = selected.has(opt.value);
+              chk.onchange = () => {
+                if (chk.checked) selected.add(opt.value);
+                else selected.delete(opt.value);
+                values[f.key] = Array.from(selected);
+                updateDynamicVisibility();
+              };
+              const sp = document.createElement('span');
+              sp.textContent = opt.label;
+              lbl.appendChild(chk);
+              lbl.appendChild(sp);
+              box.appendChild(lbl);
+            }
+            wrap.appendChild(box);
+          } else if (f.kind === 'integer' || f.kind === 'number') {
+            const inp = document.createElement('input');
+            inp.type = 'number';
+            if (f.kind === 'number') inp.step = '0.1';
+            if (f.minimum !== null && f.minimum !== undefined) inp.min = f.minimum;
+            if (f.maximum !== null && f.maximum !== undefined) inp.max = f.maximum;
+            inp.value = values[f.key] ?? '';
+            inp.onchange = () => {
+              values[f.key] = f.kind === 'integer' ? parseInt(inp.value || '0', 10) : parseFloat(inp.value || '0');
+            };
+            wrap.appendChild(inp);
+          } else if (f.kind === 'list') {
+            const inp = document.createElement('input');
+            inp.value = Array.isArray(values[f.key]) ? values[f.key].join(', ') : String(values[f.key] ?? '');
+            inp.placeholder = '多项用英文逗号分隔';
+            inp.onchange = () => {
+              values[f.key] = inp.value.split(',').map(s => s.trim()).filter(Boolean);
+            };
+            wrap.appendChild(inp);
+          } else if (f.kind === 'multiline') {
+            const ta = document.createElement('textarea');
+            ta.value = String(values[f.key] ?? '');
+            ta.onchange = () => { values[f.key] = ta.value; };
+            wrap.appendChild(ta);
+          } else {
+            const inp = document.createElement('input');
+            inp.value = String(values[f.key] ?? '');
+            inp.onchange = () => { values[f.key] = inp.value; };
+            wrap.appendChild(inp);
+          }
+        }
+
+        if (f.description) {
+          const d = document.createElement('div');
+          d.className = 'cfg-field-desc';
+          d.textContent = f.description;
+          wrap.appendChild(d);
+        }
+        form.appendChild(wrap);
+      }
+      updateDynamicVisibility();
+    }
+
+    async function saveSelectedConfig() {
+      if (!activeCfgDetail) return false;
+      const url = activeCfgDetail.mode === 'task'
+        ? '/api/tasks/' + encodeURIComponent(activeCfgDetail.id) + '/config'
+        : '/api/global-configs/' + encodeURIComponent(activeCfgDetail.id);
+      const res = await apiFetch(url, { method: 'PUT', body: JSON.stringify(activeCfgDetail.values) });
+      if (res.success) {
+        toast(res.message || '配置已保存');
+        await loadSelectedConfig();
+        return true;
+      }
+      return false;
+    }
+
+    async function resetSelectedConfig() {
+      if (!activeCfgDetail || activeCfgDetail.mode !== 'task') return;
+      const res = await apiFetch('/api/tasks/' + encodeURIComponent(activeCfgDetail.id) + '/config/reset', { method: 'POST' });
+      if (res.success) {
+        toast(res.message || '已恢复默认配置');
+        await loadSelectedConfig();
+      }
+    }
+
+    async function runSelectedTask() {
+      if (!activeCfgDetail || activeCfgDetail.mode !== 'task') return;
+      const ok = await saveSelectedConfig();
+      if (ok) {
+        await apiPost('/api/task/single', { task: activeCfgDetail.id, account_tag: currentAccountTag() });
       }
     }
 
@@ -583,7 +920,7 @@
       cp.textContent = cloud.state + (cloud.frame_source && cloud.frame_source !== 'none' ? ' · ' + cloud.frame_source : '');
       cp.className = 'pill ' + (cloud.state === 'in_game' ? 'ok' : cloud.state === 'maintenance' ? 'err' : cloud.connected ? 'warn' : '');
       const tp = document.getElementById('taskPill');
-      tp.textContent = task.running ? ('运行中: ' + (task.current_task || '启动中')) : ('状态: ' + (task.last_result || '空闲'));
+      tp.textContent = task.running ? ('运行中: ' + (task.current_task_name || task.current_task || '启动中')) : ('状态: ' + (task.last_result || '空闲'));
       tp.className = 'pill ' + (task.running ? 'ok' : task.last_result === 'maintenance' ? 'err' : '');
       const banner = document.getElementById('maintBanner');
       if (cloud.state === 'maintenance' && cloud.maintenance) {
@@ -610,7 +947,7 @@
     }
 
     function initAll() {
-      loadTasks();
+      loadTasksAndConfigs();
       loadSettings();
       refreshStatus();
       connectLogs();

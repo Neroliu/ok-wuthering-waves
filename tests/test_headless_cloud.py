@@ -534,6 +534,80 @@ class TestSchedulerAndHttpApi(unittest.TestCase):
             self.assertEqual(media, "image/jpeg")
             self.assertTrue(jpeg.startswith(b"\xff\xd8"))
 
+    def test_chinese_task_names_and_full_daily_task_config_api(self):
+        with tempfile.TemporaryDirectory() as td:
+            rt = HeadlessRuntime(
+                settings_path=Path(td) / "headless_cloud.json",
+                configs_dir=Path(td),
+                logs_dir=Path(td) / "logs",
+            )
+            api = HeadlessApiService(rt, access_token="")
+
+            # 1. /api/tasks returns official Chinese names & config counts
+            st, tasks_res = api.handle_json("GET", "/api/tasks")
+            self.assertEqual(st, 200)
+            by_cls = {t["class_name"]: t for t in tasks_res["data"]}
+            self.assertEqual(by_cls["DailyTask"]["name"], "📅 每日任务")
+            self.assertEqual(by_cls["FarmEchoTask"]["name"], "🌀 副本/大世界刷4C声骸")
+            self.assertGreaterEqual(by_cls["DailyTask"]["config_count"], 8)
+
+            # 2. /api/tasks/<DailyTask or 每日任务>/config returns full Chinese schema
+            st, cfg_res = api.handle_json("GET", "/api/tasks/每日任务/config")
+            self.assertEqual(st, 200)
+            d = cfg_res["data"]
+            self.assertEqual(d["class_name"], "DailyTask")
+            self.assertEqual(d["name"], "📅 每日任务")
+            self.assertEqual(d["config_zh"]["刷什么"], "无音区")
+            fields_by_key = {f["key"]: f for f in d["fields"]}
+            self.assertTrue(fields_by_key["Which Tacet Suppression to Farm"]["visible"])
+            self.assertFalse(fields_by_key["Which Forgery Challenge to Farm"]["visible"])
+
+            # 3. PUT accepts Chinese keys/values and persists canonical ok-script JSON
+            st, put_res = api.handle_json(
+                "PUT",
+                "/api/tasks/DailyTask/config",
+                body={
+                    "刷什么": "凝素领域",
+                    "刷第几个凝素领域(F2列表)": 3,
+                    "每日任务后运行的附加任务": ["检查每周乐园", "自动刷所有梦魇巢穴"],
+                },
+            )
+            self.assertEqual(st, 200)
+            updated = put_res["data"]
+            self.assertEqual(updated["config"]["Which to Farm"], "Forgery Challenge")
+            self.assertEqual(updated["config"]["Which Forgery Challenge to Farm"], 3)
+            self.assertIn("Auto Farm all Nightmare Nest", updated["config"]["Additional Tasks to Run After Daily Task"])
+            updated_fields = {f["key"]: f for f in updated["fields"]}
+            self.assertFalse(updated_fields["Which Tacet Suppression to Farm"]["visible"])
+            self.assertTrue(updated_fields["Which Forgery Challenge to Farm"]["visible"])
+
+            # Verify persisted file matches ok-script's configs/DailyTask.json
+            disk = json.loads((Path(td) / "DailyTask.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk["Which to Farm"], "Forgery Challenge")
+            self.assertEqual(disk["Which Forgery Challenge to Farm"], 3)
+
+            # 4. Reset restores defaults
+            st, rst_res = api.handle_json("POST", "/api/tasks/DailyTask/config/reset")
+            self.assertEqual(st, 200)
+            self.assertEqual(rst_res["data"]["config"]["Which to Farm"], "Tacet Suppression")
+
+            # 5. Global configs (Chinese labels from official ok.mo + update)
+            st, g_res = api.handle_json("GET", "/api/global-configs")
+            self.assertEqual(st, 200)
+            g_keys = {g["key"]: g["name"] for g in g_res["data"]}
+            self.assertEqual(g_keys["Monthly Card Config"], "小月卡设置")
+            self.assertEqual(g_keys["Game Hotkey"], "游戏快捷键")
+            self.assertEqual(g_keys["Character Config"], "角色设置")
+
+            st, g_put = api.handle_json(
+                "PUT",
+                "/api/global-configs/小月卡设置",
+                body={"是否检查月卡": False, "月卡时间": 5},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(g_put["data"]["config"]["Check Monthly Card"], False)
+            self.assertEqual(g_put["data"]["config"]["Monthly Card Time"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()
