@@ -614,8 +614,16 @@ _DISMISS_POPUP_JS = r"""() => {
   const forbidden = ['退出游戏', '退出登录', '注销', '取消排队', '退出排队'];
   const isForbidden = (txt) => forbidden.some((w) => txt.indexOf(w) >= 0);
 
-  // 1. If a "点击空白处关闭" / fullscreen overlay mask exists, try clicking its backdrop or close icon
+  // 0. Never dismiss the "排队模式偏好" modal via generic close icon — handled separately by selecting 排队速度优先
   const bodyText = (document.body && document.body.innerText) || '';
+  if (
+    bodyText.indexOf('排队模式偏好') >= 0 ||
+    (bodyText.indexOf('排队速度优先') >= 0 && bodyText.indexOf('游戏体验优先') >= 0)
+  ) {
+    return { dismissed: false, method: 'queue_pref_skip', hint: '排队模式偏好' };
+  }
+
+  // 1. If a "点击空白处关闭" / fullscreen overlay mask exists, try clicking its backdrop or close icon
   const blankHints = [
     '点击空白处关闭', '点击空白区域关闭', '点击任意位置关闭',
     '点击任意处关闭', '点击屏幕关闭', '点击空白关闭', '点击任意区域关闭'
@@ -699,6 +707,99 @@ _DISMISS_POPUP_JS = r"""() => {
   return { dismissed: false, method: '', hint: matchedBlank };
 }"""
 
+_CLICK_QUEUE_PREF_OPTION_JS = r"""() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    try {
+      const style = window.getComputedStyle(el);
+      if (!style) return false;
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 8 && r.height > 8;
+    } catch (e) {
+      return false;
+    }
+  };
+  const textOf = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const candidates = Array.from(document.querySelectorAll('label, button, li, div, span, p')).filter((el) => {
+    if (!isVisible(el)) return false;
+    const t = textOf(el);
+    return t.length > 0 && t.length <= 120 && t.indexOf('排队速度优先') >= 0 && t.indexOf('游戏体验优先') < 0;
+  });
+  if (candidates.length === 0) {
+    return { clicked: false, text: '' };
+  }
+  candidates.sort((a, b) => {
+    const ra = a.getBoundingClientRect();
+    const rb = b.getBoundingClientRect();
+    return (ra.width * ra.height) - (rb.width * rb.height);
+  });
+  const target = candidates[0];
+  try {
+    target.click();
+    const radio = target.querySelector('input[type="radio"], [role="radio"]');
+    if (radio && radio !== target && isVisible(radio)) {
+      const checked = radio.checked === true || radio.getAttribute('aria-checked') === 'true';
+      if (!checked) {
+        try { radio.click(); } catch (e) {}
+      }
+    }
+    return { clicked: true, text: textOf(target).slice(0, 60) };
+  } catch (e) {
+    return { clicked: false, text: '' };
+  }
+}"""
+
+_CLICK_QUEUE_PREF_CONFIRM_JS = r"""() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    try {
+      const style = window.getComputedStyle(el);
+      if (!style) return false;
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 8 && r.height > 8;
+    } catch (e) {
+      return false;
+    }
+  };
+  const textOf = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const confirmTexts = [
+    '确定', '确认', '保存', '确认选择', '确定选择', '确定并进入',
+    '开始排队', '确认并排队', '立即进入', '进入游戏', '好的', '我知道了'
+  ];
+  const inPrefModal = (el) => {
+    let p = el;
+    for (let i = 0; i < 8 && p; i += 1) {
+      const t = textOf(p);
+      if (t.indexOf('排队模式偏好') >= 0 || (t.indexOf('排队速度优先') >= 0 && t.indexOf('游戏体验优先') >= 0)) {
+        return true;
+      }
+      p = p.parentElement;
+    }
+    return false;
+  };
+  const allEls = Array.from(document.querySelectorAll('button, a, div, span')).filter((el) => {
+    if (!isVisible(el)) return false;
+    const t = textOf(el);
+    return t.length > 0 && t.length <= 12 && t.indexOf('取消') < 0 && t.indexOf('退出') < 0;
+  });
+  const modalEls = allEls.filter(inPrefModal);
+  const groups = modalEls.length > 0 ? [modalEls, allEls] : [allEls];
+  for (const els of groups) {
+    for (const target of confirmTexts) {
+      const matched = els.find((el) => textOf(el) === target);
+      if (matched) {
+        try {
+          matched.click();
+          return { clicked: true, text: target };
+        } catch (e) {}
+      }
+    }
+  }
+  return { clicked: false, text: '' };
+}"""
+
 
 _BLANK_CLOSE_HINTS = (
     "点击空白处关闭",
@@ -714,6 +815,9 @@ _QUEUE_PROMO_EXCLUDE = (
     "免排队",
     "无需排队",
     "告别排队",
+    "排队模式偏好",
+    "排队速度优先",
+    "游戏体验优先",
     "畅玩卡",
     "快速通道",
     "加速通道",
@@ -748,15 +852,22 @@ def detect_blocking_popup_hint(text: str) -> str:
     return ""
 
 
+def detect_queue_preference_modal(text: str) -> bool:
+    """Return True if Kuro Cloud's '排队模式偏好' dialog (游戏体验优先 / 排队速度优先) is visible."""
+    if not text:
+        return False
+    return "排队模式偏好" in text or ("排队速度优先" in text and "游戏体验优先" in text)
+
+
 def extract_strict_queue_info(text: str) -> str:
     """Return the real active queue status line, or ``''`` if the page is NOT genuinely queuing.
 
-    Explicitly ignores fullscreen gift/reward popups (e.g. 赠送畅玩卡 '点击空白处关闭')
-    and promotional copy about fast-track/no-queue benefits.
+    Explicitly ignores fullscreen gift/reward popups (e.g. 赠送畅玩卡 '点击空白处关闭'),
+    queue preference dialogs ('排队模式偏好'), and promotional copy about fast-track benefits.
     """
     if not text or not text.strip():
         return ""
-    if detect_blocking_popup_hint(text):
+    if detect_blocking_popup_hint(text) or detect_queue_preference_modal(text):
         return ""
     for raw_line in text.splitlines():
         line = re.sub(r"\s+", " ", raw_line).strip()
@@ -1038,6 +1149,7 @@ class KuroCloudManager:
             popup_blocking = True
             if not popup_hint:
                 popup_hint = text_popup_hint
+        queue_pref_modal = detect_queue_preference_modal(merged_text)
 
         has_sdk_token = False
         cuid = ""
@@ -1128,6 +1240,7 @@ class KuroCloudManager:
             "h5_sdk_code_visible": bool(h5_sdk_code_visible),
             "popup_blocking": bool(popup_blocking),
             "popup_hint": popup_hint,
+            "queue_pref_modal": bool(queue_pref_modal),
             "queue_info": queue_info,
             "text": merged_text,
             "video_live": bool(video_live),
@@ -1179,12 +1292,15 @@ class KuroCloudManager:
         out = self.get_status()
         out["popup_blocking"] = bool(st.get("popup_blocking"))
         out["popup_hint"] = str(st.get("popup_hint") or "")
+        out["queue_pref_modal"] = bool(st.get("queue_pref_modal"))
         return out
 
     @staticmethod
     def _classify_page_text(text: str) -> str:
         if not text or not text.strip():
             return "unknown"
+        if detect_queue_preference_modal(text):
+            return "queue_pref_modal"
         if detect_blocking_popup_hint(text):
             return "popup_blocking"
         if extract_strict_queue_info(text):
@@ -2287,6 +2403,53 @@ class KuroCloudManager:
 
         return {"dismissed": acted, "method": method, "hint": hint}
 
+    def handle_queue_preference_modal(self, cap: HeadlessBrowserCaptureMethod) -> dict[str, Any]:
+        """Select '排队速度优先' and confirm in Kuro Cloud's '排队模式偏好' dialog."""
+        option_clicked = False
+        option_text = ""
+
+        # Prefer native Playwright click on text='排队速度优先' if available, falling back to cross-frame JS
+        click_fn = getattr(cap, "find_frame_and_click", None)
+        if callable(click_fn):
+            try:
+                native_res = click_fn(["text=排队速度优先"], prefer_url_substr=None, timeout_ms=1000)
+                if isinstance(native_res, dict) and native_res.get("clicked"):
+                    option_clicked = True
+                    option_text = "排队速度优先"
+            except Exception as e:
+                logger.debug("Native click for 排队速度优先 failed: %s", e)
+
+        if not option_clicked:
+            frames, _ = self._eval_frames(cap, _CLICK_QUEUE_PREF_OPTION_JS)
+            for frame in frames:
+                res = frame.get("result")
+                if isinstance(res, dict) and res.get("clicked"):
+                    option_clicked = True
+                    option_text = str(res.get("text") or "排队速度优先")
+                    break
+
+        if option_clicked:
+            logger.info("Selected queue preference option: %s", option_text)
+            time.sleep(0.3)
+
+        confirm_clicked = False
+        confirm_text = ""
+        frames, _ = self._eval_frames(cap, _CLICK_QUEUE_PREF_CONFIRM_JS)
+        for frame in frames:
+            res = frame.get("result")
+            if isinstance(res, dict) and res.get("clicked"):
+                confirm_clicked = True
+                confirm_text = str(res.get("text") or "确认")
+                logger.info("Confirmed queue preference modal via button: %s", confirm_text)
+                break
+
+        return {
+            "handled": option_clicked or confirm_clicked,
+            "option_clicked": option_clicked,
+            "confirm_clicked": confirm_clicked,
+            "confirm_text": confirm_text,
+        }
+
     def enter_game(
         self,
         *,
@@ -2321,9 +2484,22 @@ class KuroCloudManager:
         if status["state"] == "in_game":
             return {"ok": True, "state": "in_game", "message": "已在云游戏画面中"}
 
+        # Handle queue preference modal ("排队模式偏好" -> select "排队速度优先") if already open
+        if status.get("queue_pref_modal"):
+            self.handle_queue_preference_modal(cap)
+            time.sleep(min(0.8, max(0.05, poll_interval / 4.0)))
+            status = self.inspect_state(check_maintenance=False)
+            if status["state"] == "in_game":
+                return {"ok": True, "state": "in_game", "message": "已在云游戏画面中"}
+
         # Dismiss post-login fullscreen gift/畅玩卡/notice popups (up to 3 stacked overlays) before clicking Start Game
         popup_attempts = 0
         for idx in range(3):
+            if status.get("queue_pref_modal"):
+                self.handle_queue_preference_modal(cap)
+                time.sleep(min(0.8, max(0.05, poll_interval / 4.0)))
+                status = self.inspect_state(check_maintenance=False)
+                break
             if status.get("popup_blocking") or idx == 0:
                 d_res = self.dismiss_popups(
                     cap,
@@ -2343,7 +2519,7 @@ class KuroCloudManager:
                     break
 
         last_start_click = 0.0
-        if status["state"] == "logged_in_lobby" and not status.get("popup_blocking"):
+        if status["state"] == "logged_in_lobby" and not status.get("popup_blocking") and not status.get("queue_pref_modal"):
             clicked = self._click_text_frames(cap, ["进入游戏", "开始游戏", "立即畅玩", "启动游戏"])
             if clicked and clicked.get("clicked"):
                 last_start_click = time.monotonic()
@@ -2374,6 +2550,12 @@ class KuroCloudManager:
                     self.dismiss_popups(cap, popup_blocking=True, popup_hint=str(st.get("popup_hint") or ""), attempt=0)
                 logger.info("Cloud game WebRTC stream is live; handing off to OK-WW tasks.")
                 return {"ok": True, "state": "in_game", "message": "已成功进入云游戏"}
+
+            # Handle "排队模式偏好" modal immediately by selecting "排队速度优先" + confirm
+            if st.get("queue_pref_modal"):
+                self.handle_queue_preference_modal(cap)
+                time.sleep(min(1.0, max(0.05, float(poll_interval))))
+                continue
 
             # Handle any blocking fullscreen popup (e.g. 赠送畅玩卡 '点击空白处关闭') immediately
             if st.get("popup_blocking"):
