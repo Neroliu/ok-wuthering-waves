@@ -253,6 +253,14 @@ class TestWin32Compat(unittest.TestCase):
         self.assertEqual(ctypes.windll.user32.SendMessageW(0, 0, 0, 0), 0)
         self.assertTrue(os.environ.get("WINDIR"))
         self.assertTrue((Path(os.environ["WINDIR"]) / "Fonts").is_dir())
+        # Ensure stdlib Windows-detector modules (msvcrt/winreg) are NOT poisoned on Linux
+        import asyncio
+        import subprocess
+        import sys
+        self.assertNotIn("msvcrt", sys.modules)
+        self.assertNotIn("winreg", sys.modules)
+        self.assertTrue(hasattr(asyncio, "run"))
+        self.assertTrue(hasattr(subprocess, "Popen"))
 
         with tempfile.TemporaryDirectory() as td:
             lock_file = Path(td) / "test.lock"

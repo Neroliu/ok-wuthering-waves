@@ -338,12 +338,10 @@ def install_win32_compat(force: bool = False) -> bool:
         "win32com.shell.shellcon": {},
         "win32event": {},
         "win32security": {},
-        "winreg": {},
         "pythoncom": {
             "CoInitialize": lambda *a, **kw: None,
             "CoUninitialize": lambda *a, **kw: None,
         },
-        "msvcrt": {},
         "winsound": {},
         "wmi": {},
         "pycaw": {},
