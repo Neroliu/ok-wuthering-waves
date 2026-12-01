@@ -143,6 +143,63 @@ def release_posix_mutex() -> None:
     _LOCK_FD = None
 
 
+def _find_system_font() -> Path | None:
+    """Locate a real system CJK/Latin font on Linux/macOS for Pillow & ok.core.screenshot."""
+    preferred = (
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+    )
+    for cand in preferred:
+        if cand.is_file():
+            return cand
+    fonts_root = Path("/usr/share/fonts")
+    if fonts_root.is_dir():
+        for ext in ("*.ttc", "*.ttf", "*.otf"):
+            for found in fonts_root.rglob(ext):
+                if found.is_file():
+                    return found
+    return None
+
+
+def _ensure_win_env_vars() -> None:
+    """Provide safe Windows-style environment variables & a Fonts directory on non-Windows.
+
+    Prevents ``KeyError: 'WINDIR'`` and ``os.path.exists(None)`` crashes in
+    ``ok.core.screenshot.Screenshot`` and other Windows-oriented helpers.
+    """
+    compat_root = (Path("cache") / "win_compat").resolve()
+    win_dir = Path(os.environ.get("WINDIR") or (compat_root / "Windows"))
+    fonts_dir = win_dir / "Fonts"
+    try:
+        fonts_dir.mkdir(parents=True, exist_ok=True)
+        local_app = compat_root / "AppData" / "Local"
+        roam_app = compat_root / "AppData" / "Roaming"
+        local_app.mkdir(parents=True, exist_ok=True)
+        roam_app.mkdir(parents=True, exist_ok=True)
+        # Provide msyh.ttc symlink pointing to an installed Linux font (e.g. NotoSansCJK)
+        target_font = fonts_dir / "msyh.ttc"
+        if not target_font.exists():
+            sys_font = _find_system_font()
+            if sys_font is not None:
+                try:
+                    target_font.symlink_to(sys_font)
+                except OSError:
+                    pass
+    except OSError as e:
+        logger.debug("Could not prepare win_compat directory: %s", e)
+
+    os.environ.setdefault("WINDIR", str(win_dir))
+    os.environ.setdefault("SYSTEMROOT", str(win_dir))
+    os.environ.setdefault("USERPROFILE", os.path.expanduser("~"))
+    os.environ.setdefault("LOCALAPPDATA", str(compat_root / "AppData" / "Local"))
+    os.environ.setdefault("APPDATA", str(compat_root / "AppData" / "Roaming"))
+    os.environ.setdefault("TEMP", "/tmp")
+    os.environ.setdefault("TMP", "/tmp")
+
+
 def install_win32_compat(force: bool = False) -> bool:
     """Install lightweight Win32 compatibility stubs on non-Windows platforms.
 
@@ -154,6 +211,7 @@ def install_win32_compat(force: bool = False) -> bool:
     if sys.platform == "win32" and not force:
         return False
 
+    _ensure_win_env_vars()
     _ensure_wintypes()
 
     if not hasattr(ctypes, "windll"):

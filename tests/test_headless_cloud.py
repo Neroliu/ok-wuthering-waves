@@ -251,6 +251,8 @@ class TestWin32Compat(unittest.TestCase):
         self.assertEqual(win32api.GetCursorPos(), (0, 0))
         self.assertFalse(win32gui.IsWindow(123))
         self.assertEqual(ctypes.windll.user32.SendMessageW(0, 0, 0, 0), 0)
+        self.assertTrue(os.environ.get("WINDIR"))
+        self.assertTrue((Path(os.environ["WINDIR"]) / "Fonts").is_dir())
 
         with tempfile.TemporaryDirectory() as td:
             lock_file = Path(td) / "test.lock"

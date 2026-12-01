@@ -77,6 +77,22 @@ def install_hooks(
             logger.debug("Skipping ok.util.shortcut hook: %s", e)
             installed["shortcut_noop"] = False
 
+        # Guard ok.core.screenshot against None from find_first_existing_file when no Windows font exists
+        try:
+            import ok.core.screenshot as ok_screenshot
+
+            orig_find_font = getattr(ok_screenshot, "find_first_existing_file", None)
+            if callable(orig_find_font):
+                def _safe_find_first_existing_file(filenames: Any, directory: Any) -> str:
+                    found = orig_find_font(filenames, directory)
+                    return str(found) if found else ""
+
+                _patch(ok_screenshot, "find_first_existing_file", _safe_find_first_existing_file)
+                installed["screenshot_font_guard"] = True
+        except Exception as e:
+            logger.debug("Skipping ok.core.screenshot font guard: %s", e)
+            installed["screenshot_font_guard"] = False
+
     # 2. DeviceManager headless browser registration & instantiation
     try:
         from ok.device.DeviceManager import DeviceManager

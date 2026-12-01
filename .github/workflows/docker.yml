@@ -193,6 +193,24 @@ jobs:
           from src.task.MultiAccountDailyTask import MultiAccountDailyTask
           print("Upstream imports OK:", ok.__name__, CombatCheck.__name__, DailyTask.__name__, MultiAccountDailyTask.__name__)
 
+          # Verify full OK(headless_cfg) initialization & task resolution inside real Linux container
+          import tempfile
+          from pathlib import Path
+          from plugins.headless_cloud.runtime import HeadlessRuntime
+
+          with tempfile.TemporaryDirectory() as td:
+              rt = HeadlessRuntime(
+                  settings_path=Path(td) / "headless_cloud.json",
+                  configs_dir=Path(td) / "configs",
+                  logs_dir=Path(td) / "logs",
+              )
+              ok_inst = rt.ensure_ok_initialized()
+              daily_task, is_trig = ok_inst.get_task("DailyTask")
+              assert daily_task is not None and not is_trig, "DailyTask lookup failed"
+              assert ok_inst.headless_app is not None, "headless_app init failed"
+              print("Full OK(headless_cfg) init OK:", type(ok_inst).__name__, type(daily_task).__name__)
+              ok_inst.exit_event.set()
+
           # Verify Playwright + system Chromium headless launch, 1920x1080 viewport, and CDP JPEG capture
           from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
 
