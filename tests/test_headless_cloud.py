@@ -42,6 +42,7 @@ from plugins.headless_cloud.headless_browser import (
 from plugins.headless_cloud.kuro_cloud import (
     KuroCloudManager,
     detect_blocking_popup_hint,
+    detect_cloud_disconnect_modal,
     detect_queue_preference_modal,
     extract_strict_queue_info,
     match_maintenance_text,
@@ -1241,6 +1242,94 @@ class TestKuroCloudAndMaintenance(unittest.TestCase):
             self.assertTrue(sim["speed_selected"])
             self.assertTrue(sim["pref_confirmed"])
             self.assertFalse(sim["pref_open"])
+
+    def test_cloud_connection_failure_modal_clicks_exit_and_reenters(self):
+        from plugins.headless_cloud import kuro_cloud as kc
+
+        err_text = "提示\n云服务连接失败，请稍后重试\n退出游戏"
+        self.assertEqual(detect_cloud_disconnect_modal(err_text), "云服务连接失败")
+        self.assertEqual(extract_strict_queue_info(err_text), "")
+
+        with tempfile.TemporaryDirectory() as td:
+            sim = {
+                "start_clicks": 0,
+                "error_open": False,
+                "exit_clicks": 0,
+                "video_live": False,
+            }
+            cap = _FakeCapture(visible_text="云·鸣潮 开始游戏")
+            cap.auth_signals = {
+                "has_token": True,
+                "has_sdk_token": True,
+                "cuid": "10086777",
+                "cookie_keys": [],
+                "storage_keys": [],
+            }
+            cap.has_live_webrtc_video = lambda: bool(sim["video_live"])  # type: ignore[method-assign]
+
+            def _handler(script: str, arg: Any = None):
+                if script is kc._INSPECT_LOGIN_JS:
+                    txt = err_text if sim["error_open"] else "云·鸣潮 开始游戏"
+                    return [
+                        {
+                            "url": DEFAULT_CLOUD_URL,
+                            "is_main": True,
+                            "offset": [0.0, 0.0],
+                            "result": {
+                                "text": txt,
+                                "login_dialog_visible": False,
+                                "login_trigger_visible": False,
+                                "user_profile_visible": True,
+                                "h5_sdk_phone_visible": False,
+                                "h5_sdk_code_visible": False,
+                                "popup_blocking": False,
+                                "popup_hint": "",
+                                "captcha_active": False,
+                                "captcha_box": None,
+                                "captcha_hint": "",
+                                "sms_countdown": 0,
+                                "sms_sent_toast": False,
+                                "error_message": "",
+                            },
+                        }
+                    ]
+                if script is kc._DISMISS_POPUP_JS:
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"dismissed": False, "method": "", "hint": ""}}]
+                if script is kc._CLICK_TEXT_JS:
+                    candidates = arg or []
+                    if "开始游戏" in candidates and not sim["error_open"]:
+                        sim["start_clicks"] += 1
+                        if sim["start_clicks"] == 1:
+                            # 1st attempt fails with 云服务连接失败 modal (even with stale video element!)
+                            sim["error_open"] = True
+                            sim["video_live"] = True
+                        else:
+                            # 2nd attempt after clicking 退出游戏 succeeds!
+                            sim["video_live"] = True
+                        return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "开始游戏"}}]
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": False, "text": ""}}]
+                if script is kc._CLICK_CLOUD_EXIT_JS:
+                    if sim["error_open"]:
+                        sim["exit_clicks"] += 1
+                        sim["error_open"] = False
+                        sim["video_live"] = False
+                        return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "退出游戏"}}]
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": False, "text": ""}}]
+                return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": None}]
+
+            cap.frame_handler = _handler
+            mgr = KuroCloudManager(
+                capture_getter=lambda: cap,
+                settings_getter=lambda: {"maintenance": {"enabled": False}, "cloud": {"queue_timeout": 10}},
+                logs_dir=Path(td),
+                sessions_dir=Path(td) / "sessions",
+            )
+            res = mgr.enter_game(timeout=5.0, poll_interval=0.05, account_tag="retry_user")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["state"], "in_game")
+            self.assertEqual(sim["exit_clicks"], 1)
+            self.assertEqual(sim["start_clicks"], 2)
+            self.assertFalse(sim["error_open"])
 
     def test_enter_game_raises_on_login_required(self):
         with tempfile.TemporaryDirectory() as td:

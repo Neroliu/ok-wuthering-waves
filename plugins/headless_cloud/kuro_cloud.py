@@ -800,6 +800,101 @@ _CLICK_QUEUE_PREF_CONFIRM_JS = r"""() => {
   return { clicked: false, text: '' };
 }"""
 
+_CLICK_CLOUD_EXIT_JS = r"""() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    try {
+      const style = window.getComputedStyle(el);
+      if (!style) return false;
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 8 && r.height > 8;
+    } catch (e) {
+      return false;
+    }
+  };
+  const textOf = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const inErrorModal = (el) => {
+    let p = el;
+    for (let i = 0; i < 8 && p; i += 1) {
+      const t = textOf(p);
+      if (
+        t.indexOf('云服务连接失败') >= 0 || t.indexOf('服务连接失败') >= 0 ||
+        t.indexOf('云游戏连接失败') >= 0 || t.indexOf('连接已断开') >= 0 ||
+        t.indexOf('已断开连接') >= 0 || t.indexOf('长时间未操作') >= 0 ||
+        t.indexOf('连接失败') >= 0 || t.indexOf('连接超时') >= 0 ||
+        t.indexOf('断开连接') >= 0
+      ) {
+        return true;
+      }
+      p = p.parentElement;
+    }
+    return false;
+  };
+  const targets = ['退出游戏', '重新连接', '返回首页', '重新进入', '确定', '确认'];
+  const allEls = Array.from(document.querySelectorAll('button, a, div, span')).filter((el) => {
+    if (!isVisible(el)) return false;
+    const t = textOf(el);
+    return t.length > 0 && t.length <= 12;
+  });
+  const modalEls = allEls.filter(inErrorModal);
+  const groups = modalEls.length > 0 ? [modalEls, allEls] : [allEls];
+  for (const els of groups) {
+    for (const target of targets) {
+      const matched = els.find((el) => textOf(el) === target);
+      if (matched) {
+        try {
+          matched.click();
+          return { clicked: true, text: target };
+        } catch (e) {}
+      }
+    }
+  }
+  return { clicked: false, text: '' };
+}"""
+
+
+_CLOUD_DISCONNECT_STRONG_HINTS = (
+    "云服务连接失败",
+    "服务连接失败",
+    "云游戏连接失败",
+    "连接云服务失败",
+    "连接已断开",
+    "已断开连接",
+    "网络已断开",
+    "长时间未操作",
+    "重连失败",
+)
+
+_CLOUD_DISCONNECT_SOFT_HINTS = (
+    "连接失败",
+    "连接超时",
+    "连接异常",
+    "断开连接",
+)
+
+_CLOUD_DISCONNECT_ACTION_HINTS = (
+    "退出游戏",
+    "重新连接",
+    "返回首页",
+    "重新进入",
+)
+
+
+def detect_cloud_disconnect_modal(text: str) -> str:
+    """Return matched cloud-service disconnect/failure hint when an error popup requires exiting and re-entering."""
+    if not text:
+        return ""
+    for hint in _CLOUD_DISCONNECT_STRONG_HINTS:
+        if hint in text:
+            return hint
+    has_action = any(act in text for act in _CLOUD_DISCONNECT_ACTION_HINTS)
+    if has_action:
+        for hint in _CLOUD_DISCONNECT_SOFT_HINTS:
+            if hint in text:
+                return hint
+    return ""
+
 
 _BLANK_CLOSE_HINTS = (
     "点击空白处关闭",
@@ -867,7 +962,11 @@ def extract_strict_queue_info(text: str) -> str:
     """
     if not text or not text.strip():
         return ""
-    if detect_blocking_popup_hint(text) or detect_queue_preference_modal(text):
+    if (
+        detect_blocking_popup_hint(text)
+        or detect_queue_preference_modal(text)
+        or detect_cloud_disconnect_modal(text)
+    ):
         return ""
     for raw_line in text.splitlines():
         line = re.sub(r"\s+", " ", raw_line).strip()
@@ -1150,6 +1249,8 @@ class KuroCloudManager:
             if not popup_hint:
                 popup_hint = text_popup_hint
         queue_pref_modal = detect_queue_preference_modal(merged_text)
+        cloud_error_hint = detect_cloud_disconnect_modal(merged_text)
+        cloud_error_modal = bool(cloud_error_hint)
 
         has_sdk_token = False
         cuid = ""
@@ -1185,8 +1286,8 @@ class KuroCloudManager:
                 video_live = False
 
         page_kind = self._classify_page_text(merged_text)
-        queue_info = "" if popup_blocking else self._extract_queue_info(merged_text)
-        in_queue = bool(queue_info) and not popup_blocking and not video_live
+        queue_info = "" if (popup_blocking or queue_pref_modal or cloud_error_modal) else self._extract_queue_info(merged_text)
+        in_queue = bool(queue_info) and not popup_blocking and not queue_pref_modal and not cloud_error_modal and not video_live
 
         if video_live or in_queue:
             logged_in = True
@@ -1204,7 +1305,9 @@ class KuroCloudManager:
             self.logged_in = bool(logged_in)
             current_state = self.state
 
-        if video_live:
+        if cloud_error_modal:
+            computed_state = "disconnected"
+        elif video_live:
             computed_state = "in_game"
         elif in_queue:
             computed_state = "in_queue"
@@ -1241,6 +1344,8 @@ class KuroCloudManager:
             "popup_blocking": bool(popup_blocking),
             "popup_hint": popup_hint,
             "queue_pref_modal": bool(queue_pref_modal),
+            "cloud_error_modal": bool(cloud_error_modal),
+            "cloud_error_hint": cloud_error_hint,
             "queue_info": queue_info,
             "text": merged_text,
             "video_live": bool(video_live),
@@ -1266,7 +1371,10 @@ class KuroCloudManager:
                 return self.get_status()
 
         st = self.inspect_login_state()
-        if st["video_live"]:
+        if st.get("cloud_error_modal"):
+            new_state = "disconnected"
+            queue_excerpt = ""
+        elif st["video_live"]:
             new_state = "in_game"
             queue_excerpt = ""
         elif st["in_queue"]:
@@ -1293,12 +1401,16 @@ class KuroCloudManager:
         out["popup_blocking"] = bool(st.get("popup_blocking"))
         out["popup_hint"] = str(st.get("popup_hint") or "")
         out["queue_pref_modal"] = bool(st.get("queue_pref_modal"))
+        out["cloud_error_modal"] = bool(st.get("cloud_error_modal"))
+        out["cloud_error_hint"] = str(st.get("cloud_error_hint") or "")
         return out
 
     @staticmethod
     def _classify_page_text(text: str) -> str:
         if not text or not text.strip():
             return "unknown"
+        if detect_cloud_disconnect_modal(text):
+            return "disconnected"
         if detect_queue_preference_modal(text):
             return "queue_pref_modal"
         if detect_blocking_popup_hint(text):
@@ -2450,6 +2562,69 @@ class KuroCloudManager:
             "confirm_text": confirm_text,
         }
 
+    def handle_cloud_disconnect_modal(
+        self,
+        cap: HeadlessBrowserCaptureMethod,
+        *,
+        reason: str = "",
+        retry_count: int = 0,
+    ) -> dict[str, Any]:
+        """Click '退出游戏' on cloud-service connection failure popups to return to lobby and retry."""
+        clicked = False
+        clicked_text = ""
+
+        click_fn = getattr(cap, "find_frame_and_click", None)
+        if callable(click_fn):
+            try:
+                native_res = click_fn(
+                    ["text=退出游戏", "text=重新连接", "text=返回首页"],
+                    prefer_url_substr=None,
+                    timeout_ms=1000,
+                )
+                if isinstance(native_res, dict) and native_res.get("clicked"):
+                    clicked = True
+                    clicked_text = str(native_res.get("selector") or "退出游戏").replace("text=", "")
+            except Exception as e:
+                logger.debug("Native click for 退出游戏 failed: %s", e)
+
+        if not clicked:
+            frames, _ = self._eval_frames(cap, _CLICK_CLOUD_EXIT_JS)
+            for frame in frames:
+                res = frame.get("result")
+                if isinstance(res, dict) and res.get("clicked"):
+                    clicked = True
+                    clicked_text = str(res.get("text") or "退出游戏")
+                    break
+
+        reloaded = False
+        if clicked:
+            logger.warning(
+                "Cloud connection error popup detected (%s); clicked '%s' to exit and retry re-entry (#%d)",
+                reason or "云服务连接失败",
+                clicked_text,
+                retry_count + 1,
+            )
+        elif retry_count >= 1:
+            reload_fn = getattr(cap, "reload_page", None)
+            if callable(reload_fn):
+                try:
+                    reloaded = bool(reload_fn())
+                    if reloaded:
+                        logger.warning(
+                            "Cloud connection error popup (%s) had no clickable exit button; reloaded page (#%d)",
+                            reason or "云服务连接失败",
+                            retry_count + 1,
+                        )
+                except Exception as e:
+                    logger.debug("Reload after cloud error modal failed: %s", e)
+
+        return {
+            "handled": clicked or reloaded,
+            "clicked": clicked,
+            "text": clicked_text,
+            "reloaded": reloaded,
+        }
+
     def enter_game(
         self,
         *,
@@ -2483,6 +2658,24 @@ class KuroCloudManager:
 
         if status["state"] == "in_game":
             return {"ok": True, "state": "in_game", "message": "已在云游戏画面中"}
+
+        disconnect_retries = 0
+        max_disconnect_retries = 5
+
+        # Handle stale cloud connection failure modal ("云服务连接失败" -> click "退出游戏") if already open
+        if status.get("cloud_error_modal") or status["state"] == "disconnected":
+            self.handle_cloud_disconnect_modal(
+                cap,
+                reason=str(status.get("cloud_error_hint") or "云服务连接失败"),
+                retry_count=disconnect_retries,
+            )
+            disconnect_retries += 1
+            time.sleep(min(2.0, max(0.05, poll_interval)))
+            status = self.inspect_state(check_maintenance=False)
+            if status["state"] == "need_login":
+                raise CloudLoginRequiredError("云·鸣潮尚未登录或登录态已过期，请通过 Web 控制台完成手机号验证码登录")
+            if status["state"] == "in_game":
+                return {"ok": True, "state": "in_game", "message": "已在云游戏画面中"}
 
         # Handle queue preference modal ("排队模式偏好" -> select "排队速度优先") if already open
         if status.get("queue_pref_modal"):
@@ -2550,6 +2743,24 @@ class KuroCloudManager:
                     self.dismiss_popups(cap, popup_blocking=True, popup_hint=str(st.get("popup_hint") or ""), attempt=0)
                 logger.info("Cloud game WebRTC stream is live; handing off to OK-WW tasks.")
                 return {"ok": True, "state": "in_game", "message": "已成功进入云游戏"}
+
+            # Handle cloud-service connection failure popup ("云服务连接失败" -> click "退出游戏" and retry)
+            if st.get("cloud_error_modal") or st["state"] == "disconnected":
+                if disconnect_retries >= max_disconnect_retries:
+                    return {
+                        "ok": False,
+                        "state": "disconnected",
+                        "message": f"云服务连续连接失败（{st.get('cloud_error_hint') or '已重试上限'}），请稍后重试",
+                    }
+                self.handle_cloud_disconnect_modal(
+                    cap,
+                    reason=str(st.get("cloud_error_hint") or "云服务连接失败"),
+                    retry_count=disconnect_retries,
+                )
+                disconnect_retries += 1
+                last_start_click = 0.0  # allow immediate re-entry click once back in lobby
+                time.sleep(min(2.0, max(0.05, float(poll_interval))))
+                continue
 
             # Handle "排队模式偏好" modal immediately by selecting "排队速度优先" + confirm
             if st.get("queue_pref_modal"):
