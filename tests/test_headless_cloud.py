@@ -1431,6 +1431,160 @@ class TestNotifierAndRuntimeMaintenance(unittest.TestCase):
             self.assertEqual(fake_ok.headless_app.start_controller.started, ["DailyTask", "FarmEchoTask"])
             self.assertFalse(fake_ok.exit_event.is_set())
 
+    def test_isolated_worker_subprocess_reclaims_memory_and_supports_consecutive_runs(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = HeadlessRuntime(
+                settings_path=Path(td) / "headless_cloud.json",
+                configs_dir=Path(td),
+                logs_dir=Path(td) / "logs",
+            )
+            api = HeadlessApiService(rt, access_token="")
+            # Parent has an open browser (e.g. after login); worker handoff must close it first
+            cap = _FakeCapture(visible_text="开始游戏")
+            rt._browser_capture = cap
+
+            spawned_cmds: list[list[str]] = []
+
+            class _FakeProc:
+                def __init__(self, cmd: list[str]):
+                    self.pid = 42424 + len(spawned_cmds)
+                    self._rc: int | None = None
+                    self._status_path = Path(cmd[cmd.index("--status-file") + 1])
+                    self._preview_path = Path(cmd[cmd.index("--preview-file") + 1])
+                    # Simulate worker writing live preview JPEG and status JSON before exiting
+                    self._preview_path.write_bytes(b"\xff\xd8\xff\xe0live-worker-jpeg")
+                    self._status_path.write_text(
+                        json.dumps({
+                            "task_status": {
+                                "running": True,
+                                "current_task": "DailyTask",
+                                "current_task_name": "📅 每日任务",
+                                "last_result": None,
+                                "last_exit_code": 0,
+                                "last_error": "",
+                                "finished_at": None,
+                            },
+                            "cloud_status": {"state": "in_game", "connected": True, "logged_in": True},
+                            "exit_code": None,
+                        }),
+                        encoding="utf-8",
+                    )
+                    self.stdout = iter([
+                        "2026-12-01 13:30:00 [INFO] worker: Starting OK-WW task: DailyTask\n",
+                        "2026-12-01 13:30:05 [INFO] worker: Finished OK-WW task: DailyTask\n",
+                    ])
+
+                def poll(self):
+                    return self._rc
+
+                def wait(self, timeout=None):
+                    # Verify parent can read live preview & cloud status right before exit
+                    self.live_preview_seen = rt.get_worker_preview_bytes()
+                    self.live_cloud_seen = rt.get_cloud_status()
+                    self._status_path.write_text(
+                        json.dumps({
+                            "task_status": {
+                                "running": False,
+                                "current_task": None,
+                                "current_task_name": None,
+                                "last_result": "success",
+                                "last_exit_code": 0,
+                                "last_error": "",
+                                "finished_at": "2026-12-01T13:30:06",
+                            },
+                            "cloud_status": {"state": "stopped", "connected": False, "logged_in": False},
+                            "exit_code": 0,
+                        }),
+                        encoding="utf-8",
+                    )
+                    self._rc = 0
+                    return 0
+
+                def terminate(self):
+                    self._rc = 0
+
+                def kill(self):
+                    self._rc = -9
+
+            procs: list[_FakeProc] = []
+
+            def _fake_popen(cmd, **kw):
+                spawned_cmds.append(list(cmd))
+                p = _FakeProc(cmd)
+                procs.append(p)
+                return p
+
+            with patch("plugins.headless_cloud.runtime.subprocess.Popen", side_effect=_fake_popen):
+                # Run #1
+                st, res1 = api.handle_json(
+                    "POST",
+                    "/api/task/single",
+                    body={"task": "每日任务", "account_tag": "acct_mem", "notify": False},
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(res1["data"]["isolated_worker"])
+                assert rt._task_thread is not None
+                rt._task_thread.join(timeout=5.0)
+
+                # Parent browser was closed before worker launch; OK-WW was NEVER loaded into server process
+                self.assertTrue(cap.closed)
+                self.assertIsNone(rt._browser_capture)
+                self.assertIsNone(rt._ok_instance)
+                self.assertFalse(rt.task_status["running"])
+                self.assertEqual(rt.task_status["last_result"], "success")
+                self.assertEqual(rt.task_status["last_exit_code"], 0)
+                self.assertIn("--worker", spawned_cmds[0])
+                self.assertIn("--exit", spawned_cmds[0])
+                self.assertIn("DailyTask", spawned_cmds[0])
+                self.assertIn("acct_mem", spawned_cmds[0])
+                self.assertTrue(procs[0].live_preview_seen and procs[0].live_preview_seen.startswith(b"\xff\xd8"))
+                self.assertEqual(procs[0].live_cloud_seen["state"], "in_game")
+                # Worker stdout lines streamed into log_buffer
+                recent_msgs = "\n".join(e["message"] for e in rt.log_buffer.recent(50))
+                self.assertIn("Finished OK-WW task: DailyTask", recent_msgs)
+                # Temp status & preview files cleaned up after worker exit
+                self.assertEqual(list((Path(td) / "logs").glob(".worker_*")), [])
+
+                # Run #2 immediately after: clean re-launch without stale state
+                st2, res2 = api.handle_json(
+                    "POST",
+                    "/api/task/run",
+                    body={"tasks": ["DailyTask", "NightmareNestTask"], "account_tag": "acct_mem", "notify": False},
+                )
+                self.assertEqual(st2, 200)
+                assert rt._task_thread is not None
+                rt._task_thread.join(timeout=5.0)
+                self.assertEqual(len(spawned_cmds), 2)
+                self.assertIn("NightmareNestTask", spawned_cmds[1])
+                self.assertFalse(rt.task_status["running"])
+                self.assertEqual(rt.task_status["last_result"], "success")
+
+    def test_shutdown_ok_releases_in_process_instance(self):
+        class _QuitTracker:
+            def __init__(self):
+                self.quit_called = False
+
+            def quit(self):
+                self.quit_called = True
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = HeadlessRuntime(
+                settings_path=Path(td) / "headless_cloud.json",
+                configs_dir=Path(td),
+                logs_dir=Path(td) / "logs",
+            )
+            api = HeadlessApiService(rt, access_token="")
+            tracker = _QuitTracker()
+            rt._ok_instance = tracker
+
+            st, res = api.handle_json("POST", "/api/backend/stop")
+            self.assertEqual(st, 200)
+            self.assertTrue(res["success"])
+            self.assertTrue(tracker.quit_called)
+            self.assertIsNone(rt._ok_instance)
+
 
 class TestSchedulerAndHttpApi(unittest.TestCase):
     def test_daily_scheduler_fires_once_per_day(self):

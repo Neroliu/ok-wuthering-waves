@@ -174,7 +174,7 @@ class HeadlessApiService:
                 data = self.runtime.update_global_config(cfg_key, payload)
                 return 200, envelope(True, f"已保存全局配置：{data['name']}", data)
             if m == "GET" and p == "/api/task/status":
-                return 200, envelope(True, "ok", dict(self.runtime.task_status))
+                return 200, envelope(True, "ok", self.runtime.get_task_status())
             if m == "POST" and p == "/api/task/run":
                 tasks = payload.get("tasks") or ["DailyTask"]
                 if not isinstance(tasks, list) or not tasks:
@@ -182,8 +182,9 @@ class HeadlessApiService:
                 res = self.runtime.run_tasks_async(
                     tasks,
                     account_tag=payload.get("account_tag"),
-                    exit_browser_after=bool(payload.get("exit_browser_after", False)),
+                    exit_browser_after=bool(payload.get("exit_browser_after", True)),
                     notify=bool(payload.get("notify", True)),
+                    isolate_worker=payload.get("isolate_worker"),
                 )
                 return (200 if res.get("started") else 409), envelope(
                     bool(res.get("started")), res.get("message", "tasks started"), res
@@ -195,8 +196,9 @@ class HeadlessApiService:
                 res = self.runtime.run_tasks_async(
                     [task],
                     account_tag=payload.get("account_tag"),
-                    exit_browser_after=bool(payload.get("exit_browser_after", False)),
+                    exit_browser_after=bool(payload.get("exit_browser_after", True)),
                     notify=bool(payload.get("notify", True)),
+                    isolate_worker=payload.get("isolate_worker"),
                 )
                 return (200 if res.get("started") else 409), envelope(
                     bool(res.get("started")), res.get("message", "task started"), res
@@ -211,7 +213,8 @@ class HeadlessApiService:
             if m == "POST" and p == "/api/backend/stop":
                 self.runtime.stop_tasks()
                 self.runtime.stop_browser()
-                return 200, envelope(True, "backend stopped", self.runtime.cloud.get_status())
+                self.runtime.shutdown_ok()
+                return 200, envelope(True, "backend stopped", self.runtime.get_cloud_status(live=False))
             if m == "GET" and p == "/api/backend/logs":
                 limit = int(q.get("limit", "200"))
                 return 200, envelope(True, "ok", self.runtime.log_buffer.recent(limit=limit))
@@ -219,7 +222,7 @@ class HeadlessApiService:
             # Cloud game & SMS login
             if m == "GET" and p == "/api/cloudgame/status":
                 live = q.get("inspect", "true").lower() in ("1", "true", "yes")
-                st = self.runtime.cloud.inspect_state() if live else self.runtime.cloud.get_status()
+                st = self.runtime.get_cloud_status(live=live)
                 return 200, envelope(True, "ok", st)
             if m == "POST" and p == "/api/cloudgame/start":
                 st = self.runtime.ensure_browser_started(account_tag=payload.get("account_tag"))
@@ -429,6 +432,9 @@ class HeadlessApiService:
     ) -> tuple[int, bytes, str]:
         cap = self.runtime._browser_capture
         if cap is None or not cap.connected():
+            worker_jpg = self.runtime.get_worker_preview_bytes()
+            if worker_jpg:
+                return 200, worker_jpg, "image/jpeg"
             return 404, json.dumps(envelope(False, "Browser not running")).encode("utf-8"), "application/json"
         if fmt.lower() == "png":
             data = cap.capture_png()

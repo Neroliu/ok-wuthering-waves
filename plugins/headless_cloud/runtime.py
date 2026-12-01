@@ -11,10 +11,13 @@ Coordinates:
 from __future__ import annotations
 
 import collections
+import ctypes
+import gc
 import json
 import logging
 import os
 import platform
+import subprocess
 import sys
 import threading
 import time
@@ -71,6 +74,24 @@ class LogRingBufferHandler(logging.Handler):
             for q in list(self._subscribers):
                 q.append(entry)
 
+    def append_raw(self, message: str, *, level: str = "INFO", logger_name: str = "worker") -> None:
+        """Append a pre-formatted line (e.g. from an isolated task worker subprocess) to the ring buffer."""
+        clean = (message or "").rstrip("\r\n")
+        if not clean:
+            return
+        with self._lock:
+            self._seq += 1
+            entry = {
+                "seq": self._seq,
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "level": level,
+                "logger": logger_name,
+                "message": clean,
+            }
+            self._entries.append(entry)
+            for q in list(self._subscribers):
+                q.append(entry)
+
     def recent(self, limit: int = 200) -> list[dict[str, Any]]:
         with self._lock:
             return list(self._entries)[-max(1, int(limit)):]
@@ -108,6 +129,10 @@ class HeadlessRuntime:
         self._task_stop_event = threading.Event()
         self._task_lock = threading.Lock()
         self._task_thread: threading.Thread | None = None
+        self._worker_proc: subprocess.Popen[str] | None = None
+        self._worker_status_path: Path | None = None
+        self._worker_preview_path: Path | None = None
+        self._worker_cloud_status: dict[str, Any] | None = None
         self._ok_instance: Any = None
         self._browser_capture: HeadlessBrowserCaptureMethod | None = None
         self._hooks_installed = False
@@ -175,10 +200,21 @@ class HeadlessRuntime:
 
     # ── Browser & OK instance lifecycle ──
 
-    def ensure_browser_started(self, account_tag: str | None = None) -> dict[str, Any]:
+    def _is_worker_proc_alive(self) -> bool:
+        proc = self._worker_proc
+        return proc is not None and proc.poll() is None
+
+    def ensure_browser_started(
+        self,
+        account_tag: str | None = None,
+        *,
+        persist_tag: bool = True,
+    ) -> dict[str, Any]:
+        if self._is_worker_proc_alive():
+            raise RuntimeError("任务正在隔离进程中运行，请等待任务完成或先停止任务再操作浏览器")
         self.bootstrap()
         self.cloud.reset_maintenance()
-        if account_tag:
+        if account_tag and persist_tag:
             self.update_settings({"cloud": {"account_tag": account_tag}})
 
         if self._browser_capture is not None and self._browser_capture.connected():
@@ -194,6 +230,7 @@ class HeadlessRuntime:
         else:
             settings = self.settings_store.get()
             cloud_cfg = settings.get("cloud") or {}
+            effective_tag = account_tag or cloud_cfg.get("account_tag") or "default"
             browser_cfg = {
                 "url": cloud_cfg.get("url") or "https://mc.kurogames.com/cloud/#/",
                 "resolution": tuple(cloud_cfg.get("resolution") or (1920, 1080)),
@@ -201,7 +238,7 @@ class HeadlessRuntime:
                 "mute_audio": bool(cloud_cfg.get("mute_audio", True)),
                 "capture": cloud_cfg.get("capture") or "webrtc",
                 "fake_pointer_lock": bool(cloud_cfg.get("fake_pointer_lock", True)),
-                "account_tag": cloud_cfg.get("account_tag") or "default",
+                "account_tag": effective_tag,
                 "profile_root": cloud_cfg.get("profile_root") or "cache/playwright_headless",
                 "executable_path": cloud_cfg.get("executable_path") or "",
                 "channels": list(cloud_cfg.get("channels") or ["msedge", "chrome", "chromium"]),
@@ -212,6 +249,42 @@ class HeadlessRuntime:
             self._browser_capture.start_browser()
 
         return self.cloud.inspect_state()
+
+    @staticmethod
+    def _trim_process_memory() -> None:
+        """Encourage Python GC and glibc heap trim to return freed pages to the OS."""
+        try:
+            gc.collect()
+        except Exception:
+            pass
+        if sys.platform.startswith("linux"):
+            try:
+                libc = ctypes.CDLL("libc.so.6")
+                libc.malloc_trim(0)
+            except Exception:
+                pass
+
+    def shutdown_ok(self) -> None:
+        """Release the in-process OK-WW engine (OCR / FeatureSet / TaskExecutor) and trim heap."""
+        if self._ok_instance is not None:
+            ok_inst = self._ok_instance
+            self._ok_instance = None
+            try:
+                ok_inst.quit()
+            except Exception as e:
+                logger.debug("Error quitting OK instance: %s", e)
+            # Clear global ok-script references so heavy FeatureSet / OCR objects can be GC'd
+            try:
+                from ok import og
+
+                for attr in ("ok", "executor", "task_manager", "device_manager", "app", "global_config"):
+                    if hasattr(og, attr):
+                        setattr(og, attr, None)
+            except Exception:
+                pass
+            release_posix_mutex()
+            self._trim_process_memory()
+            logger.info("Released in-process OK-WW runtime to reclaim memory.")
 
     def stop_browser(self) -> None:
         if self._browser_capture is not None:
@@ -348,6 +421,79 @@ class HeadlessRuntime:
                 resolved.append((str(item), str(item)))
         return resolved
 
+    def _should_isolate_task_worker(self, override: bool | None = None) -> bool:
+        if override is not None:
+            return bool(override)
+        cloud_cfg = self.settings_store.get().get("cloud") or {}
+        return bool(cloud_cfg.get("isolate_task_worker", True))
+
+    def _write_worker_status(self, status_path: Path | None, exit_code: int | None = None) -> None:
+        if status_path is None:
+            return
+        payload = {
+            "task_status": dict(self.task_status),
+            "cloud_status": self.cloud.get_status(),
+            "exit_code": exit_code,
+            "updated_at": time.time(),
+        }
+        try:
+            status_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = status_path.with_suffix(status_path.suffix + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, status_path)
+        except Exception as e:
+            logger.debug("Failed writing worker status file %s: %s", status_path, e)
+
+    def _sync_worker_status(self) -> dict[str, Any] | None:
+        path = self._worker_status_path
+        if path is None or not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        ts = data.get("task_status")
+        if isinstance(ts, dict):
+            for k in ("current_task", "current_task_name", "last_result", "last_exit_code", "last_error", "finished_at"):
+                if k in ts and ts[k] is not None:
+                    self.task_status[k] = ts[k]
+        cs = data.get("cloud_status")
+        if isinstance(cs, dict):
+            self._worker_cloud_status = cs
+            if cs.get("state") == "maintenance" and cs.get("maintenance"):
+                with self.cloud._lock:
+                    self.cloud.state = "maintenance"
+                    self.cloud.maintenance_info = cs.get("maintenance")
+        return data
+
+    def get_task_status(self) -> dict[str, Any]:
+        if self._is_worker_proc_alive():
+            self._sync_worker_status()
+        return dict(self.task_status)
+
+    def get_cloud_status(self, *, live: bool = False) -> dict[str, Any]:
+        if self._is_worker_proc_alive():
+            self._sync_worker_status()
+            if isinstance(self._worker_cloud_status, dict):
+                return dict(self._worker_cloud_status)
+        return self.cloud.inspect_state() if live else self.cloud.get_status()
+
+    def get_worker_preview_bytes(self) -> bytes | None:
+        """Return latest live JPEG screenshot produced by an active isolated worker subprocess."""
+        path = self._worker_preview_path
+        if not self._is_worker_proc_alive() or path is None or not path.is_file():
+            return None
+        try:
+            st = path.stat()
+            if time.time() - st.st_mtime > 15.0:
+                return None
+            data = path.read_bytes()
+            return data if data else None
+        except OSError:
+            return None
+
     def run_tasks_async(
         self,
         tasks: list[str | int],
@@ -355,14 +501,17 @@ class HeadlessRuntime:
         account_tag: str | None = None,
         exit_browser_after: bool = False,
         notify: bool = True,
+        isolate_worker: bool | None = None,
     ) -> dict[str, Any]:
         pairs = self._resolve_task_selectors(tasks)
         class_names = [p[0] for p in pairs]
         zh_names = [p[1] for p in pairs]
+        use_subprocess = self._should_isolate_task_worker(isolate_worker)
         with self._task_lock:
             if self.task_status["running"]:
                 return {"started": False, "message": "已有任务正在运行中"}
             self._task_stop_event.clear()
+            self._worker_cloud_status = None
             self.task_status.update({
                 "running": True,
                 "current_task": None,
@@ -374,8 +523,9 @@ class HeadlessRuntime:
                 "started_at": datetime.now().isoformat(timespec="seconds"),
                 "finished_at": None,
             })
+            target_fn = self._run_tasks_subprocess_worker if use_subprocess else self._run_tasks_worker
             self._task_thread = threading.Thread(
-                target=self._run_tasks_worker,
+                target=target_fn,
                 args=(pairs, account_tag, exit_browser_after, notify),
                 daemon=True,
                 name="HeadlessTaskWorker",
@@ -383,10 +533,146 @@ class HeadlessRuntime:
             self._task_thread.start()
             return {
                 "started": True,
+                "isolated_worker": use_subprocess,
                 "queue": class_names,
                 "queue_names": zh_names,
                 "message": f"已启动任务：{'、'.join(zh_names)}",
             }
+
+    def _run_tasks_subprocess_worker(
+        self,
+        task_pairs: list[tuple[str, str]],
+        account_tag: str | None,
+        exit_browser_after: bool,
+        notify: bool,
+    ) -> int:
+        """Run OK-WW tasks in a dedicated child process so 100% of OK-WW/OCR/Chromium RAM is freed on exit."""
+        tag = account_tag or (self.settings_store.get().get("cloud") or {}).get("account_tag") or "default"
+        # Close parent's browser first (persistent Playwright profile on disk retains login session)
+        if self._browser_capture is not None:
+            logger.info("Closing server browser before handing off profile '%s' to isolated task worker...", tag)
+            self.stop_browser()
+        # Release any stale in-process OK instance if one was ever initialized
+        if self._ok_instance is not None:
+            self.shutdown_ok()
+
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        run_id = f"{os.getpid()}_{int(time.time() * 1000)}"
+        status_path = self.logs_dir / f".worker_status_{run_id}.json"
+        preview_path = self.logs_dir / f".worker_preview_{run_id}.jpg"
+        self._worker_status_path = status_path
+        self._worker_preview_path = preview_path
+        self._worker_cloud_status = None
+
+        cmd = [
+            sys.executable,
+            str(self.repo_root / "main_headless.py"),
+            "--worker",
+            "--exit",
+            "--settings-path",
+            str(self.settings_store.path),
+            "--configs-dir",
+            str(self.configs_dir),
+            "--logs-dir",
+            str(self.logs_dir),
+            "--status-file",
+            str(status_path),
+            "--preview-file",
+            str(preview_path),
+            "--account",
+            str(tag),
+        ]
+        if not notify:
+            cmd.append("--no-notify")
+        for cls_name, _ in task_pairs:
+            cmd.extend(["--task", str(cls_name)])
+
+        exit_code = EXIT_ERROR
+        proc: subprocess.Popen[str] | None = None
+        try:
+            logger.info("Spawning isolated OK-WW task worker for account='%s', tasks=%s", tag, [p[0] for p in task_pairs])
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                cwd=str(self.repo_root),
+            )
+            self._worker_proc = proc
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    if line:
+                        self.log_buffer.append_raw(line, logger_name="worker")
+                        try:
+                            sys.stdout.write(line + "\n")
+                            sys.stdout.flush()
+                        except Exception:
+                            pass
+                    self._sync_worker_status()
+            exit_code = int(proc.wait())
+            final_data = self._sync_worker_status()
+
+            if final_data is None:
+                # Worker exited abruptly without writing status file (e.g. terminated or OOM)
+                if self._task_stop_event.is_set():
+                    self.task_status.update({
+                        "last_result": "stopped",
+                        "last_exit_code": EXIT_OK,
+                        "last_error": "",
+                    })
+                    exit_code = EXIT_OK
+                else:
+                    err_msg = f"隔离任务进程异常退出 (exit_code={exit_code})"
+                    self.task_status.update({
+                        "last_result": "error",
+                        "last_exit_code": exit_code if exit_code != 0 else EXIT_ERROR,
+                        "last_error": err_msg,
+                    })
+                    if notify:
+                        self.notifier.notify("task_error", "OK-WW 云游戏任务执行异常", err_msg, account_tag=tag)
+            else:
+                if self.task_status.get("last_result") is None:
+                    self.task_status["last_result"] = "success" if exit_code == EXIT_OK else "error"
+                self.task_status["last_exit_code"] = exit_code
+
+            logger.info(
+                "Isolated OK-WW task worker exited (code=%d, result=%s); Chromium & OK-WW memory fully reclaimed.",
+                exit_code,
+                self.task_status.get("last_result"),
+            )
+        except Exception as err:
+            exit_code = EXIT_ERROR
+            logger.exception("Failed running isolated task worker: %s", err)
+            self.task_status.update({
+                "last_result": "error",
+                "last_exit_code": EXIT_ERROR,
+                "last_error": str(err),
+            })
+            if notify:
+                self.notifier.notify("task_error", "OK-WW 云游戏任务启动失败", str(err), account_tag=tag)
+        finally:
+            self._worker_proc = None
+            self._worker_cloud_status = None
+            self.task_status.update({
+                "running": False,
+                "current_task": None,
+                "current_task_name": None,
+                "finished_at": self.task_status.get("finished_at") or datetime.now().isoformat(timespec="seconds"),
+            })
+            for p in (status_path, preview_path):
+                try:
+                    if p.exists():
+                        p.unlink()
+                except OSError:
+                    pass
+            self._worker_status_path = None
+            self._worker_preview_path = None
+            self._trim_process_memory()
+        return exit_code
 
     def run_tasks_blocking(
         self,
@@ -395,6 +681,8 @@ class HeadlessRuntime:
         account_tag: str | None = None,
         exit_browser_after: bool = True,
         notify: bool = True,
+        status_file: str | Path | None = None,
+        preview_file: str | Path | None = None,
     ) -> int:
         """Run one or more tasks synchronously and return a standardized CLI exit code."""
         pairs = self._resolve_task_selectors(tasks)
@@ -410,7 +698,14 @@ class HeadlessRuntime:
             "started_at": datetime.now().isoformat(timespec="seconds"),
             "finished_at": None,
         })
-        return self._run_tasks_worker(pairs, account_tag, exit_browser_after, notify)
+        return self._run_tasks_worker(
+            pairs,
+            account_tag,
+            exit_browser_after,
+            notify,
+            status_path=Path(status_file) if status_file else None,
+            preview_path=Path(preview_file) if preview_file else None,
+        )
 
     def _run_tasks_worker(
         self,
@@ -418,12 +713,41 @@ class HeadlessRuntime:
         account_tag: str | None,
         exit_browser_after: bool,
         notify: bool,
+        *,
+        status_path: Path | None = None,
+        preview_path: Path | None = None,
     ) -> int:
         tag = account_tag or (self.settings_store.get().get("cloud") or {}).get("account_tag") or "default"
         exit_code = EXIT_OK
+        preview_stop = threading.Event()
+        preview_thread: threading.Thread | None = None
+
+        if preview_path is not None:
+            def _preview_loop() -> None:
+                while not preview_stop.is_set() and not self.exit_event.is_set():
+                    cap = self._browser_capture
+                    if cap is not None and cap.connected():
+                        try:
+                            jpg = cap.capture_jpeg(quality=65, width=1280)
+                            if jpg:
+                                preview_path.parent.mkdir(parents=True, exist_ok=True)
+                                tmp = preview_path.with_suffix(preview_path.suffix + ".tmp")
+                                tmp.write_bytes(jpg)
+                                os.replace(tmp, preview_path)
+                        except Exception:
+                            pass
+                    self._write_worker_status(status_path)
+                    preview_stop.wait(timeout=1.5)
+
+            preview_thread = threading.Thread(target=_preview_loop, daemon=True, name="WorkerPreview")
+            preview_thread.start()
+
         try:
-            self.ensure_browser_started(account_tag=tag)
+            self._write_worker_status(status_path)
+            self.ensure_browser_started(account_tag=tag, persist_tag=False)
+            self._write_worker_status(status_path)
             enter_res = self.cloud.enter_game(stop_event=self._task_stop_event, account_tag=tag)
+            self._write_worker_status(status_path)
             if not enter_res.get("ok"):
                 raise RuntimeError(enter_res.get("message") or "未能进入云游戏")
 
@@ -436,6 +760,7 @@ class HeadlessRuntime:
                 self.llm_vision.reset_task_budget()
                 self.task_status["current_task"] = task_selector
                 self.task_status["current_task_name"] = zh_name
+                self._write_worker_status(status_path)
                 logger.info("Starting OK-WW task: %s (%s)", zh_name, task_selector)
                 self._execute_single_ok_task(ok_inst, task_selector)
                 if self.cloud.state == "maintenance":
@@ -502,8 +827,13 @@ class HeadlessRuntime:
                     account_tag=tag,
                 )
         finally:
+            preview_stop.set()
+            if preview_thread is not None and preview_thread.is_alive():
+                preview_thread.join(timeout=2.0)
             if exit_browser_after and exit_code != EXIT_LOGIN_REQUIRED:
                 self.stop_browser()
+                self.shutdown_ok()
+            self._write_worker_status(status_path, exit_code=exit_code)
         return exit_code
 
     def _execute_single_ok_task(self, ok_inst: Any, task_selector: str | int) -> None:
@@ -530,9 +860,22 @@ class HeadlessRuntime:
 
     def stop_tasks(self) -> dict[str, Any]:
         self._task_stop_event.set()
+        proc = self._worker_proc
+        if proc is not None and proc.poll() is None:
+            logger.info("Stopping isolated OK-WW task worker (pid=%d)...", proc.pid)
+            try:
+                proc.terminate()
+                proc.wait(timeout=6.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    pass
         self._stop_ok_executor()
         self.task_status["running"] = False
         self.task_status["current_task"] = None
+        self.task_status["current_task_name"] = None
         return dict(self.task_status)
 
     # ── Native OK-WW task config files (configs/*.json) ──
@@ -702,14 +1045,17 @@ class HeadlessRuntime:
 
     def get_system_info(self) -> dict[str, Any]:
         settings = self.settings_store.get()
+        worker_alive = self._is_worker_proc_alive()
         return {
             "plugin_version": PLUGIN_VERSION,
             "platform": sys.platform,
             "python": platform.python_version(),
             "pid": os.getpid(),
             "ok_initialized": self._ok_instance is not None,
-            "cloud": self.cloud.get_status(),
-            "task": dict(self.task_status),
+            "worker_isolated": self._should_isolate_task_worker(),
+            "worker_pid": self._worker_proc.pid if (worker_alive and self._worker_proc is not None) else None,
+            "cloud": self.get_cloud_status(live=False),
+            "task": self.get_task_status(),
             "llm_vision_enabled": self.llm_vision.enabled,
             "llm_vision_model": self.llm_vision.model,
             "scheduler": settings.get("scheduler"),
@@ -720,12 +1066,7 @@ class HeadlessRuntime:
         self.exit_event.set()
         self.stop_tasks()
         self.stop_browser()
-        if self._ok_instance is not None:
-            try:
-                self._ok_instance.quit()
-            except Exception:
-                pass
-            self._ok_instance = None
+        self.shutdown_ok()
         if self._hooks_installed:
             uninstall_hooks()
             self._hooks_installed = False

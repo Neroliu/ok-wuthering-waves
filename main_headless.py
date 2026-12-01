@@ -51,6 +51,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--url", default="", help="Override cloud gaming URL")
     parser.add_argument("--no-scheduler", action="store_true", help="Disable daily scheduler in server mode")
     parser.add_argument("--log-level", default="INFO", help="Logging level (DEBUG, INFO, WARNING, ERROR)")
+    # Internal worker-subprocess flags used by server mode to isolate OK-WW & release 100% RAM after tasks finish
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--settings-path", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--configs-dir", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--logs-dir", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--status-file", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--preview-file", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--no-notify", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
 
@@ -66,19 +74,28 @@ def main(argv: list[str] | None = None) -> int:
     from plugins.headless_cloud import EXIT_OK
     from plugins.headless_cloud.runtime import HeadlessRuntime
 
-    runtime = HeadlessRuntime()
-    patch: dict = {}
-    cloud_patch: dict = {}
-    if args.headed:
-        cloud_patch["headless"] = False
-    if args.account:
-        cloud_patch["account_tag"] = args.account
-    if args.url:
-        cloud_patch["url"] = args.url
-    if cloud_patch:
-        patch["cloud"] = cloud_patch
-    if patch:
-        runtime.update_settings(patch)
+    rt_kwargs: dict = {}
+    if args.settings_path:
+        rt_kwargs["settings_path"] = args.settings_path
+    if args.configs_dir:
+        rt_kwargs["configs_dir"] = args.configs_dir
+    if args.logs_dir:
+        rt_kwargs["logs_dir"] = args.logs_dir
+    runtime = HeadlessRuntime(**rt_kwargs)
+
+    if not args.worker:
+        patch: dict = {}
+        cloud_patch: dict = {}
+        if args.headed:
+            cloud_patch["headless"] = False
+        if args.account:
+            cloud_patch["account_tag"] = args.account
+        if args.url:
+            cloud_patch["url"] = args.url
+        if cloud_patch:
+            patch["cloud"] = cloud_patch
+        if patch:
+            runtime.update_settings(patch)
 
     def _handle_sig(_signum, _frame):
         runtime.shutdown()
@@ -90,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
-    if args.serve or not args.task:
+    if (args.serve or not args.task) and not args.worker:
         from plugins.headless_cloud.scheduler import DailyScheduler
         from plugins.headless_cloud.server import run_server
 
@@ -112,8 +129,10 @@ def main(argv: list[str] | None = None) -> int:
         return runtime.run_tasks_blocking(
             args.task,
             account_tag=args.account or None,
-            exit_browser_after=True if args.exit else False,
-            notify=True,
+            exit_browser_after=True if (args.exit or args.worker) else False,
+            notify=not args.no_notify,
+            status_file=args.status_file or None,
+            preview_file=args.preview_file or None,
         )
     finally:
         runtime.shutdown()

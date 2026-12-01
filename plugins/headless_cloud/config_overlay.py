@@ -50,6 +50,7 @@ DEFAULT_PLUGIN_SETTINGS: dict[str, Any] = {
         "profile_root": "cache/playwright_headless",
         "navigation_timeout": 60,
         "queue_timeout": 3600,
+        "isolate_task_worker": True,
         "extra_args": [],
     },
     "maintenance": {
@@ -225,6 +226,8 @@ class PluginSettingsStore:
             data["cloud"]["executable_path"] = env["OKWW_BROWSER_PATH"].strip()
         if env.get("OKWW_ACCOUNT_TAG"):
             data["cloud"]["account_tag"] = env["OKWW_ACCOUNT_TAG"].strip()
+        if env.get("OKWW_ISOLATE_TASK_WORKER") is not None:
+            data["cloud"]["isolate_task_worker"] = _parse_bool(env["OKWW_ISOLATE_TASK_WORKER"])
         if env.get("OKWW_NOTIFY_WEBHOOK"):
             data["notify"]["webhook_url"] = env["OKWW_NOTIFY_WEBHOOK"].strip()
             data["notify"]["enabled"] = True
