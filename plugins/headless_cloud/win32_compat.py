@@ -86,17 +86,66 @@ def _ensure_wintypes() -> None:
     class POINT(ctypes.Structure):
         _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
+    class SIZE(ctypes.Structure):
+        _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
+
+    class MSG(ctypes.Structure):
+        _fields_ = [
+            ("hWnd", ctypes.c_void_p),
+            ("message", ctypes.c_uint),
+            ("wParam", ctypes.c_size_t),
+            ("lParam", ctypes.c_ssize_t),
+            ("time", ctypes.c_uint32),
+            ("pt", POINT),
+        ]
+
     wintypes = types.ModuleType("ctypes.wintypes")
     wintypes.RECT = RECT  # type: ignore[attr-defined]
     wintypes.POINT = POINT  # type: ignore[attr-defined]
-    wintypes.HWND = ctypes.c_void_p  # type: ignore[attr-defined]
+    wintypes.SIZE = SIZE  # type: ignore[attr-defined]
+    wintypes.MSG = MSG  # type: ignore[attr-defined]
+    wintypes.BYTE = ctypes.c_byte  # type: ignore[attr-defined]
+    wintypes.WORD = ctypes.c_ushort  # type: ignore[attr-defined]
     wintypes.DWORD = ctypes.c_uint32  # type: ignore[attr-defined]
-    wintypes.BOOL = ctypes.c_int  # type: ignore[attr-defined]
-    wintypes.HANDLE = ctypes.c_void_p  # type: ignore[attr-defined]
-    wintypes.LPARAM = ctypes.c_ssize_t  # type: ignore[attr-defined]
-    wintypes.WPARAM = ctypes.c_size_t  # type: ignore[attr-defined]
+    wintypes.CHAR = ctypes.c_char  # type: ignore[attr-defined]
+    wintypes.WCHAR = ctypes.c_wchar  # type: ignore[attr-defined]
     wintypes.UINT = ctypes.c_uint  # type: ignore[attr-defined]
+    wintypes.INT = ctypes.c_int  # type: ignore[attr-defined]
+    wintypes.DOUBLE = ctypes.c_double  # type: ignore[attr-defined]
+    wintypes.FLOAT = ctypes.c_float  # type: ignore[attr-defined]
+    wintypes.BOOLEAN = ctypes.c_byte  # type: ignore[attr-defined]
+    wintypes.BOOL = ctypes.c_int  # type: ignore[attr-defined]
+    wintypes.ULONG = ctypes.c_ulong  # type: ignore[attr-defined]
     wintypes.LONG = ctypes.c_long  # type: ignore[attr-defined]
+    wintypes.USHORT = ctypes.c_ushort  # type: ignore[attr-defined]
+    wintypes.SHORT = ctypes.c_short  # type: ignore[attr-defined]
+    wintypes.LARGE_INTEGER = ctypes.c_longlong  # type: ignore[attr-defined]
+    wintypes.ULARGE_INTEGER = ctypes.c_ulonglong  # type: ignore[attr-defined]
+    wintypes.LPCOLESTR = ctypes.c_wchar_p  # type: ignore[attr-defined]
+    wintypes.LPOLESTR = ctypes.c_wchar_p  # type: ignore[attr-defined]
+    wintypes.OLESTR = ctypes.c_wchar_p  # type: ignore[attr-defined]
+    wintypes.LPCWSTR = ctypes.c_wchar_p  # type: ignore[attr-defined]
+    wintypes.LPWSTR = ctypes.c_wchar_p  # type: ignore[attr-defined]
+    wintypes.LPCSTR = ctypes.c_char_p  # type: ignore[attr-defined]
+    wintypes.LPSTR = ctypes.c_char_p  # type: ignore[attr-defined]
+    wintypes.LPCVOID = ctypes.c_void_p  # type: ignore[attr-defined]
+    wintypes.LPVOID = ctypes.c_void_p  # type: ignore[attr-defined]
+    wintypes.WPARAM = ctypes.c_size_t  # type: ignore[attr-defined]
+    wintypes.LPARAM = ctypes.c_ssize_t  # type: ignore[attr-defined]
+    wintypes.ATOM = ctypes.c_ushort  # type: ignore[attr-defined]
+    wintypes.LANGID = ctypes.c_ushort  # type: ignore[attr-defined]
+    wintypes.COLORREF = ctypes.c_uint32  # type: ignore[attr-defined]
+    wintypes.LGRPID = ctypes.c_uint32  # type: ignore[attr-defined]
+    wintypes.LCTYPE = ctypes.c_uint32  # type: ignore[attr-defined]
+    wintypes.LCID = ctypes.c_uint32  # type: ignore[attr-defined]
+    for hname in (
+        "HANDLE", "HACCEL", "HBITMAP", "HBRUSH", "HCOLORSPACE", "HDC", "HDESK",
+        "HDWP", "HENHMETAFILE", "HFONT", "HGDIOBJ", "HGLOBAL", "HHOOK", "HICON",
+        "HINSTANCE", "HKEY", "HKL", "HLOCAL", "HMENU", "HMETAFILE", "HMODULE",
+        "HMONITOR", "HPALETTE", "HPEN", "HRGN", "HRSRC", "HSTR", "HTASK",
+        "HWINSTA", "HWND", "SC_HANDLE", "SERVICE_STATUS_HANDLE",
+    ):
+        setattr(wintypes, hname, ctypes.c_void_p)
     ctypes.wintypes = wintypes  # type: ignore[attr-defined]
     sys.modules["ctypes.wintypes"] = wintypes
 
@@ -216,10 +265,18 @@ def install_win32_compat(force: bool = False) -> bool:
 
     if not hasattr(ctypes, "windll"):
         ctypes.windll = _FakeWinDLL("windll")  # type: ignore[attr-defined]
+    if not hasattr(ctypes, "oledll"):
+        ctypes.oledll = _FakeWinDLL("oledll")  # type: ignore[attr-defined]
     if not hasattr(ctypes, "WinDLL"):
         ctypes.WinDLL = _FakeWinDLL  # type: ignore[attr-defined]
+    if not hasattr(ctypes, "WINFUNCTYPE"):
+        ctypes.WINFUNCTYPE = ctypes.CFUNCTYPE  # type: ignore[attr-defined]
+    if not hasattr(ctypes, "HRESULT"):
+        ctypes.HRESULT = ctypes.c_long  # type: ignore[attr-defined]
     if not hasattr(ctypes, "WinError"):
         ctypes.WinError = lambda code=0, descr=None: OSError(code, descr or "WinError stub")  # type: ignore[attr-defined]
+    if not hasattr(ctypes, "get_last_error"):
+        ctypes.get_last_error = lambda: 0  # type: ignore[attr-defined]
 
     stub_specs: dict[str, dict[str, Any]] = {
         "pywintypes": {"error": OSError},
@@ -259,11 +316,36 @@ def install_win32_compat(force: bool = False) -> bool:
         "win32process": {
             "GetWindowThreadProcessId": lambda hwnd: (0, 0),
         },
+        "win32clipboard": {
+            "CF_UNICODETEXT": 13,
+            "CF_DIB": 8,
+            "OpenClipboard": lambda *a, **kw: None,
+            "CloseClipboard": lambda *a, **kw: None,
+            "EmptyClipboard": lambda *a, **kw: None,
+            "SetClipboardData": lambda *a, **kw: None,
+            "GetClipboardData": lambda *a, **kw: "",
+        },
         "win32ui": {},
+        "win32file": {},
+        "win32pipe": {},
+        "win32service": {},
+        "win32ts": {},
+        "win32crypt": {},
         "win32com": {},
         "win32com.client": {"Dispatch": _NoOpCallable("win32com.client.Dispatch", None)},
+        "win32com.shell": {},
+        "win32com.shell.shell": {},
+        "win32com.shell.shellcon": {},
         "win32event": {},
         "win32security": {},
+        "winreg": {},
+        "pythoncom": {
+            "CoInitialize": lambda *a, **kw: None,
+            "CoUninitialize": lambda *a, **kw: None,
+        },
+        "msvcrt": {},
+        "winsound": {},
+        "wmi": {},
         "pycaw": {},
         "pycaw.pycaw": {
             "AudioUtilities": _NoOpCallable("AudioUtilities", None),
