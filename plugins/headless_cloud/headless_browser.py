@@ -682,7 +682,90 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         return self._run_quietly(self.page.screenshot(type="png", timeout=SCREENSHOT_TIMEOUT_MS), timeout=10.0)
 
     def has_live_webrtc_video(self) -> bool:
-        return self._frame_source == "WebRTC video" and self._webrtc is not None and self._webrtc.connected
+        """Return True when the cloud game WebRTC video stream is actively playing.
+
+        Checks both the active ``ok-script`` WebRTC tap (if already started) and
+        live browser DOM/RTCPeerConnection state across all frames so ``enter_game()``
+        can reliably detect stream startup before ``do_get_frame()`` is ever invoked.
+        Static lobby background ``<video>`` elements (which lack a live ``MediaStream``
+        ``srcObject``) are explicitly ignored.
+        """
+        if self._frame_source == "WebRTC video" and self._webrtc is not None and self._webrtc.connected:
+            return True
+        if not self.connected():
+            return False
+        return bool(self._run_quietly(self._detect_live_game_stream_async(), timeout=5.0))
+
+    async def _detect_live_game_stream_async(self) -> bool:
+        page = self.page
+        if page is None:
+            return False
+        script = r"""() => {
+          const isLargeVisible = (el, minW, minH) => {
+            if (!el) return false;
+            try {
+              const st = window.getComputedStyle(el);
+              if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+              const r = el.getBoundingClientRect();
+              return r.width >= minW && r.height >= minH;
+            } catch (e) {
+              return false;
+            }
+          };
+
+          // 1. Primary signal: visible <video> bound to a live MediaStream (WebRTC cloud stream)
+          const videos = Array.from(document.querySelectorAll('video'));
+          for (const v of videos) {
+            if (!isLargeVisible(v, 320, 180)) continue;
+            const srcObj = v.srcObject;
+            if (srcObj && typeof srcObj.getVideoTracks === 'function') {
+              const tracks = srcObj.getVideoTracks();
+              const hasLiveTrack = tracks.some((t) => t && t.readyState === 'live');
+              if (hasLiveTrack && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && !v.ended) {
+                return true;
+              }
+            }
+          }
+
+          // 2. Secondary signal: connected RTCPeerConnection with live remote video receiver + large video/canvas
+          const pcs = Array.isArray(window.__okPeerConnections) ? window.__okPeerConnections : [];
+          let pcVideoLive = false;
+          for (const pc of pcs) {
+            if (!pc) continue;
+            const cs = String(pc.connectionState || '').toLowerCase();
+            const ice = String(pc.iceConnectionState || '').toLowerCase();
+            if (cs !== 'connected' && ice !== 'connected' && ice !== 'completed') continue;
+            try {
+              const receivers = typeof pc.getReceivers === 'function' ? pc.getReceivers() : [];
+              if (receivers.some((r) => r && r.track && r.track.kind === 'video' && r.track.readyState === 'live')) {
+                pcVideoLive = true;
+                break;
+              }
+            } catch (e) {}
+          }
+          if (pcVideoLive) {
+            for (const v of videos) {
+              if (isLargeVisible(v, 640, 360) && v.readyState >= 2 && v.videoWidth > 0 && !v.ended) {
+                return true;
+              }
+            }
+            const canvases = Array.from(document.querySelectorAll('canvas'));
+            for (const c of canvases) {
+              if (isLargeVisible(c, 640, 360) && c.width >= 320 && c.height >= 180) {
+                return true;
+              }
+            }
+          }
+          return false;
+        }"""
+        frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
+        for frame in frames:
+            try:
+                if await frame.evaluate(script):
+                    return True
+            except Exception:
+                continue
+        return False
 
     # ── Remote interaction & DOM inspection helpers (for Web UI, Operator API & KuroCloud) ──
 

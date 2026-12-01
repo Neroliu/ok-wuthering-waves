@@ -60,6 +60,8 @@ _INSPECT_LOGIN_JS = r"""() => {
     captcha_active: false,
     captcha_box: null,
     captcha_hint: '',
+    popup_blocking: false,
+    popup_hint: '',
     sms_countdown: 0,
     sms_sent_toast: false,
     error_message: '',
@@ -249,6 +251,19 @@ _INSPECT_LOGIN_JS = r"""() => {
     if (!hint && captchaTextHit) hint = captchaTextHit;
     if (!hint && hintSource) hint = hintSource.slice(0, 60);
     result.captcha_hint = hint;
+  }
+
+  // 4.5. Dismissible fullscreen / reward / notice popup (e.g. 赠送畅玩卡 "点击空白处关闭")
+  const blankCloseHints = [
+    '点击空白处关闭', '点击空白区域关闭', '点击任意位置关闭',
+    '点击任意处关闭', '点击屏幕关闭', '点击空白关闭', '点击任意区域关闭'
+  ];
+  for (const h of blankCloseHints) {
+    if (text.indexOf(h) >= 0) {
+      result.popup_blocking = true;
+      result.popup_hint = h;
+      break;
+    }
   }
 
   // 5. SMS countdown / sent toast
@@ -582,6 +597,177 @@ _CLICK_CAPTCHA_REFRESH_JS = r"""() => {
   return { clicked: false, text: '' };
 }"""
 
+_DISMISS_POPUP_JS = r"""() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    try {
+      const style = window.getComputedStyle(el);
+      if (!style) return false;
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 4 && r.height > 4;
+    } catch (e) {
+      return false;
+    }
+  };
+  const textOf = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const forbidden = ['退出游戏', '退出登录', '注销', '取消排队', '退出排队'];
+  const isForbidden = (txt) => forbidden.some((w) => txt.indexOf(w) >= 0);
+
+  // 1. If a "点击空白处关闭" / fullscreen overlay mask exists, try clicking its backdrop or close icon
+  const bodyText = (document.body && document.body.innerText) || '';
+  const blankHints = [
+    '点击空白处关闭', '点击空白区域关闭', '点击任意位置关闭',
+    '点击任意处关闭', '点击屏幕关闭', '点击空白关闭', '点击任意区域关闭'
+  ];
+  const matchedBlank = blankHints.find((h) => bodyText.indexOf(h) >= 0) || '';
+  if (matchedBlank) {
+    const maskSelectors = [
+      '.van-overlay', '.el-overlay', '.ant-modal-wrap', '.modal-mask', '.dialog-mask',
+      '[class*="mask"]', '[class*="overlay"]', '[class*="backdrop"]', '[class*="modal"]'
+    ];
+    for (const sel of maskSelectors) {
+      let els = [];
+      try {
+        els = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+      } catch (e) {
+        els = [];
+      }
+      for (const el of els) {
+        const r = el.getBoundingClientRect();
+        if (r.width >= window.innerWidth * 0.6 && r.height >= window.innerHeight * 0.6) {
+          try {
+            el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }));
+            return { dismissed: true, method: 'mask_click', hint: matchedBlank };
+          } catch (e) {}
+        }
+      }
+    }
+  }
+
+  // 2. Click explicit safe dismissal buttons inside modals/dialogs
+  const safeTexts = ['我知道了', '下次再说', '暂不开启', '不再提示', '同意并继续', '跳过引导'];
+  const clickables = Array.from(document.querySelectorAll('button, a, div, span')).filter(isVisible);
+  for (const target of safeTexts) {
+    const matched = clickables.find((el) => {
+      const txt = textOf(el);
+      return txt && txt.length <= 16 && txt.indexOf(target) >= 0 && !isForbidden(txt);
+    });
+    if (matched) {
+      try {
+        matched.click();
+        return { dismissed: true, method: 'button_text', hint: textOf(matched) };
+      } catch (e) {}
+    }
+  }
+
+  // 3. Click visible close '×' button ONLY when inside a modal/popup/guide container (never inside login/captcha)
+  const closeSelectors = [
+    '.guide-close-btn__x', '.van-dialog__close', '.el-dialog__close',
+    '[class*="modal"] [class*="close"]', '[class*="dialog"] [class*="close"]',
+    '[class*="popup"] [class*="close"]', '[class*="guide"] [class*="close"]',
+    '[aria-label="关闭"]', '[aria-label="Close"]'
+  ];
+  for (const sel of closeSelectors) {
+    let els = [];
+    try {
+      els = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+    } catch (e) {
+      els = [];
+    }
+    for (const el of els) {
+      let skip = false;
+      let p = el;
+      for (let i = 0; i < 6 && p; i += 1) {
+        const c = (String(p.className || '') + ' ' + String(p.id || '')).toLowerCase();
+        if (c.indexOf('login') >= 0 || c.indexOf('geetest') >= 0 || c.indexOf('captcha') >= 0 || c.indexOf('__sdk__') >= 0) {
+          skip = true;
+          break;
+        }
+        p = p.parentElement;
+      }
+      if (skip) continue;
+      const txt = textOf(el);
+      if (isForbidden(txt)) continue;
+      try {
+        el.click();
+        return { dismissed: true, method: 'close_icon', hint: sel };
+      } catch (e) {}
+    }
+  }
+
+  return { dismissed: false, method: '', hint: matchedBlank };
+}"""
+
+
+_BLANK_CLOSE_HINTS = (
+    "点击空白处关闭",
+    "点击空白区域关闭",
+    "点击任意位置关闭",
+    "点击任意处关闭",
+    "点击屏幕关闭",
+    "点击空白关闭",
+    "点击任意区域关闭",
+)
+
+_QUEUE_PROMO_EXCLUDE = (
+    "免排队",
+    "无需排队",
+    "告别排队",
+    "畅玩卡",
+    "快速通道",
+    "加速通道",
+    "专属通道",
+    "特权",
+    "权益",
+    "赠送",
+    "开通",
+    "购买",
+    "续费",
+    "会员",
+)
+
+_QUEUE_ACTIVE_PATTERNS = (
+    re.compile(r"(?<!免)(?<!无需)(?<!告别)(?:正在排队中?|排队中)"),
+    re.compile(r"当前排队(?:人数|位置|第)?\s*[:：]?\s*\d+"),
+    re.compile(r"当前排队中"),
+    re.compile(r"前方(?:还有|排队)\s*\d+\s*人"),
+    re.compile(r"预计(?:还需|需要)?等待\s*[\d~～\-]+\s*(?:分钟|小时|秒)"),
+    re.compile(r"预估排队时间"),
+    re.compile(r"排队(?:位置|进度|号|序号)\s*[:：]?\s*\d+"),
+)
+
+
+def detect_blocking_popup_hint(text: str) -> str:
+    """Return the matched dismiss-by-blank-area hint if a fullscreen popup is visible."""
+    if not text:
+        return ""
+    for hint in _BLANK_CLOSE_HINTS:
+        if hint in text:
+            return hint
+    return ""
+
+
+def extract_strict_queue_info(text: str) -> str:
+    """Return the real active queue status line, or ``''`` if the page is NOT genuinely queuing.
+
+    Explicitly ignores fullscreen gift/reward popups (e.g. 赠送畅玩卡 '点击空白处关闭')
+    and promotional copy about fast-track/no-queue benefits.
+    """
+    if not text or not text.strip():
+        return ""
+    if detect_blocking_popup_hint(text):
+        return ""
+    for raw_line in text.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line or len(line) > 160:
+            continue
+        if any(ex in line for ex in _QUEUE_PROMO_EXCLUDE):
+            continue
+        if any(pat.search(line) for pat in _QUEUE_ACTIVE_PATTERNS):
+            return line[:120]
+    return ""
+
 
 def match_maintenance_text(text: str, keywords: list[str] | None = None) -> str | None:
     """Return a concise excerpt if ``text`` clearly indicates server maintenance."""
@@ -749,6 +935,8 @@ class KuroCloudManager:
                 "h5_sdk_frame_present": False,
                 "h5_sdk_phone_visible": False,
                 "h5_sdk_code_visible": False,
+                "popup_blocking": False,
+                "popup_hint": "",
                 "text": "",
                 "video_live": False,
                 "in_queue": False,
@@ -765,6 +953,8 @@ class KuroCloudManager:
         h5_sdk_frame_present = False
         h5_sdk_phone_visible = False
         h5_sdk_code_visible = False
+        popup_blocking = False
+        popup_hint = ""
         captcha_active = False
         captcha_hint = ""
         captcha_box: dict[str, float] | None = None
@@ -788,6 +978,12 @@ class KuroCloudManager:
             user_profile_visible = user_profile_visible or bool(res.get("user_profile_visible"))
             h5_sdk_phone_visible = h5_sdk_phone_visible or bool(res.get("h5_sdk_phone_visible"))
             h5_sdk_code_visible = h5_sdk_code_visible or bool(res.get("h5_sdk_code_visible"))
+            if res.get("popup_blocking"):
+                popup_blocking = True
+                if not popup_hint:
+                    ph = res.get("popup_hint") or ""
+                    if isinstance(ph, str) and ph.strip():
+                        popup_hint = ph.strip()[:80]
             captcha_active = captcha_active or bool(res.get("captcha_active"))
             if not captcha_hint:
                 hint = res.get("captcha_hint") or ""
@@ -837,6 +1033,11 @@ class KuroCloudManager:
                     text_parts.append(visible)
 
         merged_text = "\n".join(text_parts)
+        text_popup_hint = detect_blocking_popup_hint(merged_text)
+        if text_popup_hint:
+            popup_blocking = True
+            if not popup_hint:
+                popup_hint = text_popup_hint
 
         has_sdk_token = False
         cuid = ""
@@ -872,7 +1073,8 @@ class KuroCloudManager:
                 video_live = False
 
         page_kind = self._classify_page_text(merged_text)
-        in_queue = page_kind == "in_queue"
+        queue_info = "" if popup_blocking else self._extract_queue_info(merged_text)
+        in_queue = bool(queue_info) and not popup_blocking and not video_live
 
         if video_live or in_queue:
             logged_in = True
@@ -924,6 +1126,9 @@ class KuroCloudManager:
             "h5_sdk_frame_present": bool(h5_sdk_frame_present),
             "h5_sdk_phone_visible": bool(h5_sdk_phone_visible),
             "h5_sdk_code_visible": bool(h5_sdk_code_visible),
+            "popup_blocking": bool(popup_blocking),
+            "popup_hint": popup_hint,
+            "queue_info": queue_info,
             "text": merged_text,
             "video_live": bool(video_live),
             "in_queue": bool(in_queue),
@@ -953,7 +1158,7 @@ class KuroCloudManager:
             queue_excerpt = ""
         elif st["in_queue"]:
             new_state = "in_queue"
-            queue_excerpt = self._extract_queue_info(st.get("text", ""))
+            queue_excerpt = st.get("queue_info") or ""
         elif st["logged_in"]:
             new_state = "logged_in_lobby"
             queue_excerpt = ""
@@ -971,13 +1176,18 @@ class KuroCloudManager:
                 self.state = new_state
                 self.queue_info = queue_excerpt
             self.logged_in = bool(st["logged_in"])
-        return self.get_status()
+        out = self.get_status()
+        out["popup_blocking"] = bool(st.get("popup_blocking"))
+        out["popup_hint"] = str(st.get("popup_hint") or "")
+        return out
 
     @staticmethod
     def _classify_page_text(text: str) -> str:
         if not text or not text.strip():
             return "unknown"
-        if any(k in text for k in ("排队中", "正在排队", "当前排队", "前方还有", "预计等待")):
+        if detect_blocking_popup_hint(text):
+            return "popup_blocking"
+        if extract_strict_queue_info(text):
             return "in_queue"
         if any(k in text for k in ("连接已断开", "已断开连接", "长时间未操作", "重新连接", "退出游戏")):
             return "disconnected"
@@ -989,11 +1199,7 @@ class KuroCloudManager:
 
     @staticmethod
     def _extract_queue_info(text: str) -> str:
-        for line in text.splitlines():
-            clean = line.strip()
-            if any(k in clean for k in ("排队", "前方", "预计", "等待")):
-                return clean[:120]
-        return "正在排队中..."
+        return extract_strict_queue_info(text)
 
     def check_web_maintenance(self, *, confirm: bool = True) -> str | None:
         """Detect cloud platform maintenance via HTTP 5xx or visible page text (with confirmation)."""
@@ -2012,7 +2218,74 @@ class KuroCloudManager:
             logger.warning("Failed to save cloud session backup: %s", e)
             return None
 
-    # ── Enter game & queue polling ──
+    # ── Popup dismissal & enter game / queue polling ──
+
+    def dismiss_popups(
+        self,
+        cap: HeadlessBrowserCaptureMethod,
+        *,
+        popup_blocking: bool = False,
+        popup_hint: str = "",
+        attempt: int = 0,
+    ) -> dict[str, Any]:
+        """Dismiss post-login reward/gift overlays (e.g. 赠送畅玩卡 '点击空白处关闭') and notices.
+
+        For fullscreen overlays that instruct '点击空白处关闭', clicks a safe outer corner
+        of the viewport via real Playwright mouse input (since clicking the hint text itself
+        often does nothing), plus clicks modal masks / safe dismissal buttons.
+        """
+        acted = False
+        method = ""
+        hint = popup_hint
+
+        # 1. If a "点击空白处关闭" fullscreen popup is visible, click a real blank backdrop corner
+        if popup_blocking:
+            vw = float(getattr(cap, "width", 1920) or 1920)
+            vh = float(getattr(cap, "height", 1080) or 1080)
+            blank_points = (
+                (max(20.0, vw * 0.03), max(20.0, vh * 0.05)),
+                (min(vw - 20.0, vw * 0.97), max(20.0, vh * 0.05)),
+                (max(20.0, vw * 0.03), min(vh - 20.0, vh * 0.95)),
+                (min(vw - 20.0, vw * 0.97), min(vh - 20.0, vh * 0.95)),
+                (vw * 0.5, min(vh - 20.0, vh * 0.96)),
+            )
+            px, py = blank_points[attempt % len(blank_points)]
+            click_fn = getattr(cap, "remote_click", None)
+            if callable(click_fn):
+                try:
+                    if click_fn(px, py):
+                        acted = True
+                        method = "blank_corner_click"
+                        logger.info(
+                            "Dismissed cloud fullscreen popup (%s) via blank-area click (%.0f, %.0f)",
+                            hint or "点击空白处关闭",
+                            px,
+                            py,
+                        )
+                except Exception as e:
+                    logger.debug("Blank-area click failed: %s", e)
+            if attempt >= 2:
+                key_fn = getattr(cap, "remote_key", None)
+                if callable(key_fn):
+                    try:
+                        key_fn("Escape")
+                        acted = True
+                        method = method or "escape_key"
+                    except Exception:
+                        pass
+
+        # 2. Also inspect/dismiss modal masks, safe notice buttons, and modal close icons across frames
+        frames, _ = self._eval_frames(cap, _DISMISS_POPUP_JS)
+        for frame in frames:
+            res = frame.get("result")
+            if isinstance(res, dict) and res.get("dismissed"):
+                acted = True
+                method = method or str(res.get("method") or "dom_dismiss")
+                hint = hint or str(res.get("hint") or "")
+                logger.info("Dismissed cloud popup via %s (%s)", res.get("method"), res.get("hint"))
+                break
+
+        return {"dismissed": acted, "method": method, "hint": hint}
 
     def enter_game(
         self,
@@ -2020,8 +2293,9 @@ class KuroCloudManager:
         timeout: float | None = None,
         stop_event: threading.Event | None = None,
         account_tag: str = "default",
+        poll_interval: float = 3.0,
     ) -> dict[str, Any]:
-        """Click 'Start / Enter Game', handle queue waiting, and raise on maintenance/login expiry."""
+        """Dismiss popups, click 'Start / Enter Game', poll real queue text, and wait for live WebRTC stream."""
         cap = self._capture()
         if cap is None or not cap.connected():
             raise RuntimeError("无头浏览器未启动")
@@ -2047,15 +2321,37 @@ class KuroCloudManager:
         if status["state"] == "in_game":
             return {"ok": True, "state": "in_game", "message": "已在云游戏画面中"}
 
-        # Dismiss optional announcement / guide popups and click Start Game
-        self._click_text_frames(cap, ["我知道了", "下次再说", "关闭", "同意并继续"])
-        time.sleep(0.5)
-        clicked = self._click_text_frames(cap, ["进入游戏", "开始游戏", "立即畅玩", "启动游戏"])
-        if clicked and clicked.get("clicked"):
-            logger.info("Clicked cloud lobby button: %s", clicked.get("text"))
-            self.save_session_backup(account_tag)
+        # Dismiss post-login fullscreen gift/畅玩卡/notice popups (up to 3 stacked overlays) before clicking Start Game
+        popup_attempts = 0
+        for idx in range(3):
+            if status.get("popup_blocking") or idx == 0:
+                d_res = self.dismiss_popups(
+                    cap,
+                    popup_blocking=bool(status.get("popup_blocking")),
+                    popup_hint=str(status.get("popup_hint") or ""),
+                    attempt=idx,
+                )
+                if d_res.get("dismissed"):
+                    popup_attempts += 1
+                    time.sleep(min(0.8, max(0.05, poll_interval / 4.0)))
+                    status = self.inspect_state(check_maintenance=False)
+                    if status["state"] == "in_game":
+                        return {"ok": True, "state": "in_game", "message": "已在云游戏画面中"}
+                    if not status.get("popup_blocking"):
+                        break
+                else:
+                    break
+
+        last_start_click = 0.0
+        if status["state"] == "logged_in_lobby" and not status.get("popup_blocking"):
+            clicked = self._click_text_frames(cap, ["进入游戏", "开始游戏", "立即畅玩", "启动游戏"])
+            if clicked and clicked.get("clicked"):
+                last_start_click = time.monotonic()
+                logger.info("Clicked cloud lobby button: %s", clicked.get("text"))
+                self.save_session_backup(account_tag)
 
         last_queue_log = ""
+        last_lobby_log = 0.0
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 return {"ok": False, "state": self.state, "message": "已取消进入游戏"}
@@ -2073,15 +2369,43 @@ class KuroCloudManager:
             if st["state"] == "need_login":
                 raise CloudLoginRequiredError("云·鸣潮要求重新登录（手机号验证码）")
             if st["state"] == "in_game":
+                # Dismiss any post-stream web notice/agreement overlay (similar to SRA confirm())
+                if st.get("popup_blocking"):
+                    self.dismiss_popups(cap, popup_blocking=True, popup_hint=str(st.get("popup_hint") or ""), attempt=0)
                 logger.info("Cloud game WebRTC stream is live; handing off to OK-WW tasks.")
                 return {"ok": True, "state": "in_game", "message": "已成功进入云游戏"}
 
-            if st["state"] == "in_queue" and st["queue_info"] != last_queue_log:
-                last_queue_log = st["queue_info"]
-                logger.info("Cloud queue status: %s", last_queue_log)
-            elif st["state"] == "logged_in_lobby":
-                self._click_text_frames(cap, ["进入游戏", "开始游戏", "立即畅玩", "启动游戏"])
+            # Handle any blocking fullscreen popup (e.g. 赠送畅玩卡 '点击空白处关闭') immediately
+            if st.get("popup_blocking"):
+                self.dismiss_popups(
+                    cap,
+                    popup_blocking=True,
+                    popup_hint=str(st.get("popup_hint") or ""),
+                    attempt=popup_attempts,
+                )
+                popup_attempts += 1
+                time.sleep(min(1.0, max(0.05, float(poll_interval))))
+                continue
 
-            time.sleep(3.0)
+            if st["state"] == "in_queue":
+                qinfo = str(st.get("queue_info") or "").strip()
+                if qinfo and qinfo != last_queue_log:
+                    last_queue_log = qinfo
+                    logger.info("Cloud queue status: %s", last_queue_log)
+            elif st["state"] == "logged_in_lobby":
+                # Clear any non-blocking notice/guide modal, and handle optional queue-tier selection
+                self.dismiss_popups(cap, popup_blocking=False, attempt=0)
+                self._click_text_frames(cap, ["普通队列", "继续排队"])
+                now = time.monotonic()
+                if now - last_start_click >= 8.0:
+                    clicked = self._click_text_frames(cap, ["进入游戏", "开始游戏", "立即畅玩", "启动游戏"])
+                    if clicked and clicked.get("clicked"):
+                        last_start_click = now
+                        logger.info("Clicked cloud lobby button: %s", clicked.get("text"))
+                if now - last_lobby_log >= 15.0:
+                    last_lobby_log = now
+                    logger.info("Waiting for cloud game stream to start (state=logged_in_lobby)...")
+
+            time.sleep(max(0.05, float(poll_interval)))
 
         return {"ok": False, "state": self.state, "message": "等待进入云游戏超时"}

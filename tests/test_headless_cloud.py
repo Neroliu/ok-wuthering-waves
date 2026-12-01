@@ -39,7 +39,12 @@ from plugins.headless_cloud.headless_browser import (
     clean_profile_locks,
     sanitize_account_tag,
 )
-from plugins.headless_cloud.kuro_cloud import KuroCloudManager, match_maintenance_text
+from plugins.headless_cloud.kuro_cloud import (
+    KuroCloudManager,
+    detect_blocking_popup_hint,
+    extract_strict_queue_info,
+    match_maintenance_text,
+)
 from plugins.headless_cloud.llm_vision import LlmVision
 from plugins.headless_cloud.notifier import CloudNotifier
 from plugins.headless_cloud.runtime import HeadlessRuntime
@@ -1032,6 +1037,123 @@ class TestKuroCloudAndMaintenance(unittest.TestCase):
             self.assertFalse(res["success"])
             self.assertFalse(res["data"]["logged_in"])
             self.assertEqual(res["data"]["stage"], "session_inject_unverified")
+
+    def test_fullscreen_gift_popup_not_misclassified_as_queue_and_dismissed_in_enter_game(self):
+        from plugins.headless_cloud import kuro_cloud as kc
+
+        # 1. Strict queue detection vs. 赠送畅玩卡 / 点击空白处关闭 / promo copy
+        gift_popup_text = (
+            "恭喜获得赠送畅玩卡\n"
+            "畅玩卡享快速通道免排队，告别排队中，减少预计等待时间\n"
+            "点击空白处关闭"
+        )
+        self.assertEqual(detect_blocking_popup_hint(gift_popup_text), "点击空白处关闭")
+        self.assertEqual(extract_strict_queue_info(gift_popup_text), "")
+
+        promo_lobby_text = "云·鸣潮\n开通畅玩卡享免排队快速通道\n开始游戏"
+        self.assertEqual(extract_strict_queue_info(promo_lobby_text), "")
+
+        real_queue_text = "云·鸣潮\n当前排队人数：42\n前方还有 42 人\n预计等待 5 分钟"
+        self.assertIn("当前排队人数：42", extract_strict_queue_info(real_queue_text))
+
+        # 2. Full enter_game() flow:
+        #    Stage 0: logged in, blocked by fullscreen 赠送畅玩卡 popup ('点击空白处关闭')
+        #    Stage 1: blank-corner remote_click dismisses popup -> clicks '开始游戏' -> enters real queue
+        #    Stage 2: queue finishes -> live WebRTC video stream starts -> enter_game() returns ok=True, state='in_game'
+        with tempfile.TemporaryDirectory() as td:
+            sim = {
+                "popup_open": True,
+                "started_clicked": False,
+                "queue_polls": 0,
+                "video_live": False,
+            }
+            cap = _FakeCapture(visible_text=gift_popup_text)
+            cap.auth_signals = {
+                "has_token": True,
+                "has_sdk_token": True,
+                "cuid": "10086999",
+                "cookie_keys": [],
+                "storage_keys": [],
+            }
+
+            orig_click = cap.remote_click
+
+            def _click_dismisses_popup(x: float, y: float, button: str = "left", delay_ms: int = 30) -> bool:
+                orig_click(x, y, button=button, delay_ms=delay_ms)
+                if sim["popup_open"]:
+                    sim["popup_open"] = False
+                    cap._visible_text = "云·鸣潮 通行证ID: 10086999 开始游戏"
+                return True
+
+            cap.remote_click = _click_dismisses_popup  # type: ignore[method-assign]
+            cap.has_live_webrtc_video = lambda: bool(sim["video_live"])  # type: ignore[method-assign]
+
+            def _handler(script: str, arg: Any = None):
+                if script is kc._INSPECT_LOGIN_JS:
+                    if sim["popup_open"]:
+                        txt = gift_popup_text
+                    elif sim["started_clicked"] and not sim["video_live"]:
+                        sim["queue_polls"] += 1
+                        if sim["queue_polls"] >= 2:
+                            sim["video_live"] = True
+                            txt = ""
+                        else:
+                            txt = "正在排队中\n前方还有 8 人\n预计等待 1 分钟"
+                    else:
+                        txt = "云·鸣潮 通行证ID: 10086999 开始游戏"
+                    return [
+                        {
+                            "url": DEFAULT_CLOUD_URL,
+                            "is_main": True,
+                            "offset": [0.0, 0.0],
+                            "result": {
+                                "text": txt,
+                                "login_dialog_visible": False,
+                                "login_trigger_visible": False,
+                                "user_profile_visible": True,
+                                "h5_sdk_phone_visible": False,
+                                "h5_sdk_code_visible": False,
+                                "popup_blocking": sim["popup_open"],
+                                "popup_hint": "点击空白处关闭" if sim["popup_open"] else "",
+                                "captcha_active": False,
+                                "captcha_box": None,
+                                "captcha_hint": "",
+                                "sms_countdown": 0,
+                                "sms_sent_toast": False,
+                                "error_message": "",
+                            },
+                        }
+                    ]
+                if script is kc._DISMISS_POPUP_JS:
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"dismissed": False, "method": "", "hint": ""}}]
+                if script is kc._CLICK_TEXT_JS:
+                    candidates = arg or []
+                    if not sim["popup_open"] and "开始游戏" in candidates:
+                        sim["started_clicked"] = True
+                        return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "开始游戏"}}]
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": False, "text": ""}}]
+                return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": None}]
+
+            cap.frame_handler = _handler
+            mgr = KuroCloudManager(
+                capture_getter=lambda: cap,
+                settings_getter=lambda: {"maintenance": {"enabled": False}, "cloud": {"queue_timeout": 10}},
+                logs_dir=Path(td),
+                sessions_dir=Path(td) / "sessions",
+            )
+
+            # Before enter_game, state must be logged_in_lobby (with popup_blocking=True), NOT in_queue!
+            st0 = mgr.inspect_state(check_maintenance=False)
+            self.assertEqual(st0["state"], "logged_in_lobby")
+            self.assertTrue(st0["popup_blocking"])
+            self.assertEqual(st0["queue_info"], "")
+
+            res = mgr.enter_game(timeout=5.0, poll_interval=0.05, account_tag="gift_user")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["state"], "in_game")
+            self.assertFalse(sim["popup_open"])
+            self.assertTrue(sim["started_clicked"])
+            self.assertTrue(any(act[0] == "click" for act in cap.actions))
 
     def test_enter_game_raises_on_login_required(self):
         with tempfile.TemporaryDirectory() as td:

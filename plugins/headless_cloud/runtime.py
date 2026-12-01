@@ -237,6 +237,19 @@ class HeadlessRuntime:
     def ensure_ok_initialized(self) -> Any:
         """Lazily initialize OK-WW's OK engine using a zero-invasion runtime config copy."""
         if self._ok_instance is not None:
+            dm = getattr(self._ok_instance, "device_manager", None)
+            if (
+                dm is not None
+                and self._browser_capture is not None
+                and self._browser_capture.connected()
+                and dm.capture_method is not self._browser_capture
+            ):
+                from ok.device.interaction import BrowserInteraction
+
+                dm.capture_method = self._browser_capture
+                dm.interaction = BrowserInteraction(self._browser_capture)
+                if "browser" in getattr(dm, "device_dict", {}):
+                    dm.device_dict["browser"]["connected"] = True
             return self._ok_instance
         self.bootstrap()
         from config import config as upstream_config
