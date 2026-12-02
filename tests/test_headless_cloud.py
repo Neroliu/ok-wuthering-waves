@@ -2239,6 +2239,80 @@ class TestTaskReliabilityHooks(unittest.TestCase):
 
         self.assertIs(_FakeFindFeature.wait_feature, orig_wait)
 
+    def test_wait_login_maintenance_skips_ocr_when_logged_in_and_ensure_main_timeout_floor(self):
+        class _FakeBaseWWTask:
+            def __init__(self, *, logged_in=False, browser=True, ocr_texts=None):
+                self.logged_in = logged_in
+                self._browser = browser
+                self._ocr_texts = ocr_texts or []
+                self.ocr_calls = 0
+                self.ensure_main_calls = []
+
+            def is_browser(self):
+                return self._browser
+
+            def ocr(self, log=False):
+                self.ocr_calls += 1
+                return list(self._ocr_texts)
+
+            def wait_login(self):
+                if not self.logged_in:
+                    return False
+                return None
+
+            def ensure_main(self, esc=True, time_out=30):
+                self.ensure_main_calls.append((esc, time_out))
+                return time_out
+
+            def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
+                return None
+
+            def openF2Book(self, feature="gray_book_all_monsters"):
+                return None
+
+            def walk_find_echo(self, backward_time=1, time_out=3):
+                return None
+
+            def yolo_find_echo(self, use_color=False, turn=True, update_function=None, time_out=8, threshold=0.5):
+                return False, False
+
+        orig_wait_login = _FakeBaseWWTask.wait_login
+        orig_ensure_main = _FakeBaseWWTask.ensure_main
+        maint_events = []
+        cm, hooks = self._install_with_fake_base_task(_FakeBaseWWTask)
+        with cm:
+            try:
+                installed = hooks.install_hooks(
+                    maintenance_checker=lambda texts, _t: "服务器维护" if "服务器维护" in texts else None,
+                    on_maintenance=lambda err: maint_events.append(err.detail),
+                )
+                self.assertTrue(installed.get("maintenance_wait_login"))
+                self.assertTrue(installed.get("cloud_ensure_main_timeout"))
+
+                # 1. Already logged in -> wait_login hook MUST NOT run full-screen OCR
+                t_in = _FakeBaseWWTask(logged_in=True, browser=True, ocr_texts=["服务器维护"])
+                self.assertIsNone(t_in.wait_login())
+                self.assertEqual(t_in.ocr_calls, 0)
+                self.assertEqual(maint_events, [])
+
+                # 2. Not yet logged in -> wait_login hook runs maintenance OCR and raises
+                t_out = _FakeBaseWWTask(logged_in=False, browser=True, ocr_texts=["服务器维护"])
+                with self.assertRaises(ServerMaintenanceError):
+                    t_out.wait_login()
+                self.assertEqual(t_out.ocr_calls, 1)
+                self.assertEqual(maint_events, ["服务器维护"])
+
+                # 3. ensure_main raises short timeout (<20s) to 20s in browser mode, preserves >=20s and desktop mode
+                self.assertEqual(t_in.ensure_main(time_out=10), 20)
+                self.assertEqual(t_in.ensure_main(esc=False, time_out=180), 180)
+                t_desk = _FakeBaseWWTask(logged_in=True, browser=False)
+                self.assertEqual(t_desk.ensure_main(time_out=10), 10)
+            finally:
+                hooks.uninstall_hooks()
+
+        self.assertIs(_FakeBaseWWTask.wait_login, orig_wait_login)
+        self.assertIs(_FakeBaseWWTask.ensure_main, orig_ensure_main)
+
 
 if __name__ == "__main__":
     unittest.main()

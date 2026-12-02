@@ -222,11 +222,18 @@ def install_hooks(
         try:
             from src.task.BaseWWTask import BaseWWTask
 
-            orig_wait_login = BaseWWTask.wait_login
+            orig_wait_login = _ORIGINALS.get((BaseWWTask, "wait_login"), BaseWWTask.wait_login)
 
             def _maintenance_aware_wait_login(self_task: Any, *args: Any, **kwargs: Any) -> Any:
                 result = orig_wait_login(self_task, *args, **kwargs)
-                if not result and getattr(self_task, "is_browser", lambda: False)():
+                # Mirror upstream wait_login(): skip expensive full-screen maintenance OCR once logged in,
+                # otherwise every in-game is_main() ESC iteration wastes ~2-3s on CPU OCR and can starve
+                # short ensure_main(time_out=10) calls (e.g. DailyTask.claim_daily / claim_mail).
+                if (
+                    not result
+                    and not getattr(self_task, "logged_in", False)
+                    and getattr(self_task, "is_browser", lambda: False)()
+                ):
                     try:
                         texts = self_task.ocr(log=False) or []
                         matched = maintenance_checker(texts, self_task)
@@ -473,6 +480,36 @@ def install_hooks(
     except Exception as e:
         logger.debug("Skipping BaseWWTask echo pickup guard: %s", e)
         installed["echo_pickup_combat_guard"] = False
+
+    # 9. BaseWWTask.ensure_main cloud-browser timeout floor (accounts for cloud OCR + stream RTT)
+    try:
+        from src.task.BaseWWTask import BaseWWTask
+
+        orig_ensure_main = _ORIGINALS.get((BaseWWTask, "ensure_main"), BaseWWTask.ensure_main)
+
+        def _cloud_safe_ensure_main(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            is_browser = getattr(self_task, "is_browser", None)
+            if callable(is_browser) and is_browser():
+                if "time_out" in kwargs and kwargs["time_out"] is not None and kwargs["time_out"] < 20:
+                    logger.debug(
+                        "Raising ensure_main timeout from %.1fs to 20.0s in cloud browser mode.",
+                        float(kwargs["time_out"]),
+                    )
+                    kwargs = dict(kwargs)
+                    kwargs["time_out"] = 20
+                elif len(args) >= 2 and args[1] is not None and args[1] < 20:
+                    logger.debug(
+                        "Raising ensure_main timeout from %.1fs to 20.0s in cloud browser mode.",
+                        float(args[1]),
+                    )
+                    args = (args[0], 20, *args[2:])
+            return orig_ensure_main(self_task, *args, **kwargs)
+
+        _patch(BaseWWTask, "ensure_main", _cloud_safe_ensure_main)
+        installed["cloud_ensure_main_timeout"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseWWTask.ensure_main hook: %s", e)
+        installed["cloud_ensure_main_timeout"] = False
 
     _ACTIVE = True
     logger.info("Installed headless cloud runtime hooks: %s", installed)
