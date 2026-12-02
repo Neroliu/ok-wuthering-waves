@@ -253,13 +253,13 @@ def install_hooks(
             logger.debug("Skipping BaseWWTask.wait_login hook: %s", e)
             installed["maintenance_wait_login"] = False
 
-    # 5. Optional rate-limited LLM Vision fallback on FindFeature.wait_feature timeout
+    # 5. Optional rate-limited LLM Vision fallback on required FindFeature.wait_feature timeout
     if llm_vision_getter is not None:
         try:
             from ok.feature.Box import Box
             from ok.task.task import FindFeature
 
-            orig_wait_feature = FindFeature.wait_feature
+            orig_wait_feature = _ORIGINALS.get((FindFeature, "wait_feature"), FindFeature.wait_feature)
 
             def _llm_enhanced_wait_feature(
                 self_ff: Any,
@@ -301,14 +301,25 @@ def install_hooks(
                 if found is not None:
                     return found
 
+                # Only invoke LLM fallback for required waits (raise_if_not_found=True).
+                # Optional probes (raise_if_not_found=False, e.g. gem_add_stamina, revive_confirm)
+                # expect None in the common case; an LLM false positive triggers wrong recovery clicks.
                 vision = llm_vision_getter()
                 if (
-                    vision is not None
+                    raise_if_not_found
+                    and vision is not None
                     and isinstance(feature, str)
                     and time_out >= 1.0
-                    and vision.try_consume_fallback_budget()
                 ):
-                    fallback_box = _try_llm_locate_feature(self_ff, vision, feature, Box)
+                    fallback_box = _try_llm_locate_feature(
+                        self_ff,
+                        vision,
+                        feature,
+                        Box,
+                        search_box=box,
+                        horizontal_variance=horizontal_variance,
+                        vertical_variance=vertical_variance,
+                    )
                     if fallback_box is not None:
                         return fallback_box
 
@@ -577,8 +588,93 @@ def _wrap_echo_pickup_method(orig_fn: Callable[..., Any], method_name: str) -> C
     return _safe_echo_pickup
 
 
-def _try_llm_locate_feature(task_obj: Any, vision: Any, feature_name: str, box_cls: Any) -> Any:
-    """Attempt a single multimodal LLM template lookup when native matching times out."""
+def _task_log_info(task_obj: Any, message: str) -> None:
+    """Mirror key hook diagnostics into ok-script's task logger when available."""
+    log_info = getattr(task_obj, "log_info", None)
+    if callable(log_info):
+        try:
+            log_info(message)
+        except Exception:
+            pass
+
+
+def _extract_box_bounds(box_obj: Any) -> tuple[float, float, float, float] | None:
+    if box_obj is None:
+        return None
+    try:
+        x = float(getattr(box_obj, "x"))
+        y = float(getattr(box_obj, "y"))
+        bw = float(getattr(box_obj, "width"))
+        bh = float(getattr(box_obj, "height"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if bw <= 0 or bh <= 0:
+        return None
+    return (x, y, x + bw, y + bh)
+
+
+def _resolve_llm_allowed_region(
+    task_obj: Any,
+    feat: Any,
+    *,
+    frame_width: int,
+    frame_height: int,
+    search_box: Any = None,
+    horizontal_variance: float = 0.0,
+    vertical_variance: float = 0.0,
+) -> tuple[float, float, float, float] | None:
+    """Compute allowed pixel bounds (x1, y1, x2, y2) for validating an LLM fallback match."""
+    resolved_box = search_box
+    if isinstance(resolved_box, str):
+        getter = getattr(task_obj, "get_box_by_name", None)
+        if callable(getter):
+            try:
+                resolved_box = getter(resolved_box)
+            except Exception:
+                resolved_box = None
+        else:
+            resolved_box = None
+
+    explicit_bounds = _extract_box_bounds(resolved_box)
+    if explicit_bounds is not None:
+        bx1, by1, bx2, by2 = explicit_bounds
+        pad_x = max(8.0, frame_width * 0.02)
+        pad_y = max(8.0, frame_height * 0.02)
+        return (
+            max(0.0, bx1 - pad_x),
+            max(0.0, by1 - pad_y),
+            min(float(frame_width), bx2 + pad_x),
+            min(float(frame_height), by2 + pad_y),
+        )
+
+    feat_bounds = _extract_box_bounds(feat)
+    if feat_bounds is None:
+        return None
+    fx1, fy1, fx2, fy2 = feat_bounds
+    hv = max(float(horizontal_variance or 0.0), 0.08)
+    vv = max(float(vertical_variance or 0.0), 0.08)
+    pad_x = frame_width * hv
+    pad_y = frame_height * vv
+    return (
+        max(0.0, fx1 - pad_x),
+        max(0.0, fy1 - pad_y),
+        min(float(frame_width), fx2 + pad_x),
+        min(float(frame_height), fy2 + pad_y),
+    )
+
+
+def _try_llm_locate_feature(
+    task_obj: Any,
+    vision: Any,
+    feature_name: str,
+    box_cls: Any,
+    *,
+    search_box: Any = None,
+    horizontal_variance: float = 0.0,
+    vertical_variance: float = 0.0,
+) -> Any:
+    """Attempt a single multimodal LLM template lookup when a required native match times out."""
+    display_name = feature_name.value if hasattr(feature_name, "value") else str(feature_name)
     try:
         frame = getattr(getattr(task_obj, "executor", None), "frame", None)
         if frame is None:
@@ -587,15 +683,28 @@ def _try_llm_locate_feature(task_obj: Any, vision: Any, feature_name: str, box_c
         template_mat = getattr(feat, "mat", None)
         if template_mat is None:
             return None
-        res = vision.locate(template_mat, frame, description=f"UI element '{feature_name}'", label=feature_name)
+        if not vision.try_consume_fallback_budget():
+            return None
+        res = vision.locate(
+            template_mat,
+            frame,
+            description=f"UI element '{display_name}'",
+            label=display_name,
+        )
         if not res.found or res.box is None:
+            logger.info("LLM vision fallback missed '%s' reason=%s", display_name, res.reason)
+            _task_log_info(task_obj, f"llm_vision fallback missed {display_name}")
             return None
         if res.confidence is not None and res.confidence < vision.min_confidence:
             logger.info(
                 "LLM vision candidate for '%s' rejected: confidence %.2f < %.2f",
-                feature_name,
+                display_name,
                 res.confidence,
                 vision.min_confidence,
+            )
+            _task_log_info(
+                task_obj,
+                f"llm_vision fallback rejected {display_name}: conf {res.confidence:.2f} < {vision.min_confidence:.2f}",
             )
             return None
         h, w = frame.shape[:2]
@@ -603,9 +712,54 @@ def _try_llm_locate_feature(task_obj: Any, vision: Any, feature_name: str, box_c
         if pbox is None:
             return None
         x1, y1, x2, y2 = pbox
+        bw, bh = x2 - x1, y2 - y1
+        # Reject degenerate full-screen boxes unless the template itself covers almost the entire screen
+        tpl_h, tpl_w = template_mat.shape[:2] if hasattr(template_mat, "shape") else (0, 0)
+        if bw > w * 0.9 and bh > h * 0.9 and not (tpl_w > w * 0.8 and tpl_h > h * 0.8):
+            logger.info(
+                "LLM vision candidate for '%s' rejected: degenerate full-screen box (%d,%d,%d,%d)",
+                display_name,
+                x1,
+                y1,
+                x2,
+                y2,
+            )
+            _task_log_info(task_obj, f"llm_vision fallback rejected {display_name}: full-screen box")
+            return None
+
+        allowed = _resolve_llm_allowed_region(
+            task_obj,
+            feat,
+            frame_width=w,
+            frame_height=h,
+            search_box=search_box,
+            horizontal_variance=horizontal_variance,
+            vertical_variance=vertical_variance,
+        )
+        if allowed is not None:
+            cx = (x1 + x2) / 2.0
+            cy = (y1 + y2) / 2.0
+            ax1, ay1, ax2, ay2 = allowed
+            if not (ax1 <= cx <= ax2 and ay1 <= cy <= ay2):
+                logger.info(
+                    "LLM vision candidate for '%s' rejected: center (%.0f,%.0f) outside allowed (%.0f,%.0f,%.0f,%.0f)",
+                    display_name,
+                    cx,
+                    cy,
+                    ax1,
+                    ay1,
+                    ax2,
+                    ay2,
+                )
+                _task_log_info(
+                    task_obj,
+                    f"llm_vision fallback rejected {display_name}: center ({int(cx)},{int(cy)}) out of bounds",
+                )
+                return None
+
         logger.info(
             "LLM vision fallback matched '%s' at (%d,%d,%d,%d) conf=%s reason=%s",
-            feature_name,
+            display_name,
             x1,
             y1,
             x2,
@@ -613,7 +767,11 @@ def _try_llm_locate_feature(task_obj: Any, vision: Any, feature_name: str, box_c
             res.confidence,
             res.reason,
         )
-        return box_cls(x1, y1, x2 - x1, y2 - y1, confidence=res.confidence or 0.8, name=feature_name)
+        _task_log_info(
+            task_obj,
+            f"llm_vision fallback matched {display_name} at ({x1},{y1},{x2},{y2}) conf={res.confidence}",
+        )
+        return box_cls(x1, y1, bw, bh, confidence=res.confidence or 0.8, name=feature_name)
     except Exception as e:
-        logger.debug("LLM vision fallback for '%s' failed: %s", feature_name, e)
+        logger.debug("LLM vision fallback for '%s' failed: %s", display_name, e)
         return None

@@ -2054,6 +2054,191 @@ class TestTaskReliabilityHooks(unittest.TestCase):
         self.assertIs(_FakeBaseWWTask.walk_find_echo, orig_walk_echo)
         self.assertIs(_FakeBaseWWTask.yolo_find_echo, orig_yolo_echo)
 
+    def test_llm_wait_feature_hook_skips_optional_probes_and_validates_bounds(self):
+        import sys
+        import types
+        from unittest.mock import patch
+        from plugins.headless_cloud import hooks
+        from plugins.headless_cloud.llm_vision import LlmVisionResult
+
+        class CannotFindException(Exception):
+            pass
+
+        class _FakeBox:
+            def __init__(self, x, y, width, height, confidence=1.0, name=""):
+                self.x = x
+                self.y = y
+                self.width = width
+                self.height = height
+                self.confidence = confidence
+                self.name = name
+
+        class _FakeArray:
+            def __init__(self, h, w):
+                self.shape = (h, w, 3)
+
+        class _FakeFeature:
+            def __init__(self, x, y, w, h):
+                self.x = x
+                self.y = y
+                self.width = w
+                self.height = h
+                self.mat = _FakeArray(h, w)
+
+        class _FakeFindFeature:
+            def __init__(self, features, named_boxes=None):
+                self._features = features
+                self._named_boxes = named_boxes or {}
+                self.executor = type("Exec", (), {"frame": _FakeArray(1080, 1920)})()
+                self.logs = []
+
+            def log_info(self, msg):
+                self.logs.append(msg)
+
+            def get_feature_by_name(self, name):
+                return self._features.get(name)
+
+            def get_box_by_name(self, name):
+                return self._named_boxes.get(name)
+
+            def wait_feature(
+                self,
+                feature,
+                horizontal_variance=0,
+                vertical_variance=0,
+                threshold=0,
+                time_out=0,
+                pre_action=None,
+                post_action=None,
+                use_gray_scale=False,
+                box=None,
+                raise_if_not_found=False,
+                canny_lower=0,
+                canny_higher=0,
+                settle_time=-1,
+                frame_processor=None,
+                target_height=0,
+            ):
+                return None
+
+        class _FakeVision:
+            def __init__(self, next_result):
+                self.min_confidence = 0.7
+                self.next_result = next_result
+                self.budget_calls = 0
+                self.locate_calls = 0
+
+            def try_consume_fallback_budget(self):
+                self.budget_calls += 1
+                return True
+
+            def locate(self, template_mat, frame, description="", label=""):
+                self.locate_calls += 1
+                return self.next_result
+
+        fake_ok = types.ModuleType("ok")
+        fake_ok_feature = types.ModuleType("ok.feature")
+        fake_ok_feature_box = types.ModuleType("ok.feature.Box")
+        fake_ok_feature_box.Box = _FakeBox
+        fake_ok_task = types.ModuleType("ok.task")
+        fake_ok_task_task = types.ModuleType("ok.task.task")
+        fake_ok_task_task.FindFeature = _FakeFindFeature
+        fake_ok_task_exc = types.ModuleType("ok.task.exceptions")
+        fake_ok_task_exc.CannotFindException = CannotFindException
+
+        orig_wait = _FakeFindFeature.wait_feature
+        vision = _FakeVision(
+            LlmVisionResult(found=True, box=(0.55, 0.38, 0.62, 0.48), confidence=0.92, reason="hallucinated")
+        )
+
+        with patch.dict(
+            sys.modules,
+            {
+                "ok": fake_ok,
+                "ok.feature": fake_ok_feature,
+                "ok.feature.Box": fake_ok_feature_box,
+                "ok.task": fake_ok_task,
+                "ok.task.task": fake_ok_task_task,
+                "ok.task.exceptions": fake_ok_task_exc,
+            },
+        ):
+            try:
+                installed = hooks.install_hooks(llm_vision_getter=lambda: vision)
+                self.assertTrue(installed.get("llm_wait_feature"))
+
+                ff = _FakeFindFeature(
+                    features={
+                        "gem_add_stamina": _FakeFeature(1087, 412, 90, 102),
+                        "revive_confirm_hcenter_vcenter": _FakeFeature(1200, 640, 120, 60),
+                        "team_start_challenge": _FakeFeature(1700, 960, 180, 60),
+                    },
+                    named_boxes={"right_bottom_roi": _FakeBox(1600, 900, 320, 180)},
+                )
+
+                # 1. Optional probes (raise_if_not_found=False, default) must NEVER trigger LLM fallback
+                self.assertIsNone(
+                    ff.wait_feature("gem_add_stamina", horizontal_variance=0.4, vertical_variance=0.05, time_out=2)
+                )
+                self.assertIsNone(ff.wait_feature("revive_confirm_hcenter_vcenter", threshold=0.8, time_out=2))
+                self.assertEqual(vision.budget_calls, 0)
+                self.assertEqual(vision.locate_calls, 0)
+
+                # 2. Required wait with in-bounds LLM match succeeds and logs to task
+                vision.next_result = LlmVisionResult(
+                    found=True, box=(1710 / 1920, 965 / 1080, 1870 / 1920, 1020 / 1080), confidence=0.88, reason="ok"
+                )
+                matched = ff.wait_feature("team_start_challenge", time_out=5, raise_if_not_found=True)
+                self.assertIsInstance(matched, _FakeBox)
+                self.assertEqual(matched.name, "team_start_challenge")
+                self.assertEqual(vision.locate_calls, 1)
+                self.assertTrue(any("llm_vision fallback matched team_start_challenge" in m for m in ff.logs))
+
+                # 3. Required wait with out-of-bounds hallucination (feature region) is rejected
+                vision.next_result = LlmVisionResult(
+                    found=True, box=(0.10, 0.10, 0.20, 0.20), confidence=0.95, reason="wrong corner"
+                )
+                with self.assertRaises(CannotFindException):
+                    ff.wait_feature("team_start_challenge", time_out=5, raise_if_not_found=True)
+                self.assertTrue(any("out of bounds" in m for m in ff.logs))
+
+                # 4. Required wait with named search box rejects match outside the ROI
+                vision.next_result = LlmVisionResult(
+                    found=True, box=(0.50, 0.50, 0.58, 0.56), confidence=0.95, reason="center hallucination"
+                )
+                with self.assertRaises(CannotFindException):
+                    ff.wait_feature(
+                        "team_start_challenge",
+                        box="right_bottom_roi",
+                        time_out=5,
+                        raise_if_not_found=True,
+                    )
+
+                # 5. Required wait rejects degenerate full-screen box
+                vision.next_result = LlmVisionResult(
+                    found=True, box=(0.01, 0.01, 0.99, 0.99), confidence=0.99, reason="entire screen"
+                )
+                with self.assertRaises(CannotFindException):
+                    ff.wait_feature(
+                        "team_start_challenge",
+                        horizontal_variance=1.0,
+                        vertical_variance=1.0,
+                        time_out=5,
+                        raise_if_not_found=True,
+                    )
+                self.assertTrue(any("full-screen box" in m for m in ff.logs))
+
+                # 6. Missing template does NOT consume fallback budget or call LLM
+                budget_before = vision.budget_calls
+                locate_before = vision.locate_calls
+                with self.assertRaises(CannotFindException):
+                    ff.wait_feature("missing_template_feature", time_out=5, raise_if_not_found=True)
+                self.assertEqual(vision.budget_calls, budget_before)
+                self.assertEqual(vision.locate_calls, locate_before)
+            finally:
+                hooks.uninstall_hooks()
+
+        self.assertIs(_FakeFindFeature.wait_feature, orig_wait)
+
 
 if __name__ == "__main__":
     unittest.main()

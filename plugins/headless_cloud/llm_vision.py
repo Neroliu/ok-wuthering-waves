@@ -68,6 +68,7 @@ class LlmVision:
         "你是游戏界面视觉定位助手。用户会给出目标说明（以及可能附带模板图 TARGET）和当前游戏截图 SCREENSHOT，"
         "请判断 SCREENSHOT 中是否存在匹配的目标界面元素，并给出该元素的外接矩形。"
         "坐标使用相对 SCREENSHOT 宽高的 0~1 比例。"
+        "如果 SCREENSHOT 中不存在与目标高度一致的元素，或你不确定，必须返回 success=false、data=null，严禁猜测或勉强匹配其他相似图标。"
         "只输出一个 JSON 对象，不要输出 Markdown 代码块、解释或任何多余文本。"
     )
 
