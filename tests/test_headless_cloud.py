@@ -1962,6 +1962,98 @@ class TestTaskReliabilityHooks(unittest.TestCase):
 
         self.assertIs(_FakeBaseWWTask.openF2Book, orig_open)
 
+    def test_echo_pickup_hook_prevents_stale_in_combat_not_in_combat_crash(self):
+        class NotInCombatException(Exception):
+            pass
+
+        class TaskDisabledException(Exception):
+            pass
+
+        class _FakeBaseWWTask:
+            def __init__(self, *, yolo_exc=None):
+                self._in_combat = False
+                self.skip_combat_check = False
+                self.reset_reasons = []
+                self.picked = 0
+                self._yolo_exc = yolo_exc
+
+            def reset_to_false(self, reason=""):
+                self.reset_reasons.append(reason)
+                self._in_combat = False
+                self.skip_combat_check = False
+                return False
+
+            def sleep_check(self):
+                if self.skip_combat_check:
+                    return
+                if self._in_combat:
+                    raise NotInCombatException("sleep check not in combat")
+
+            def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
+                return None
+
+            def openF2Book(self, feature="gray_book_all_monsters"):
+                return None
+
+            def walk_find_echo(self, backward_time=1, time_out=3):
+                # Reproduce NightmareNestTask 21:01:26 bug: false-positive in_combat sets _in_combat=True
+                self._in_combat = True
+                # pick_f() triggers sleep_check()
+                self.sleep_check()
+                return None
+
+            def yolo_find_echo(self, use_color=False, turn=True, update_function=None, time_out=8, threshold=0.5):
+                if self._yolo_exc is not None:
+                    self._in_combat = True
+                    raise self._yolo_exc
+                # Simulate pick_f -> sleep -> sleep_check after walking to echo
+                self.sleep_check()
+                self.picked += 1
+                return True, False
+
+        orig_walk_echo = _FakeBaseWWTask.walk_find_echo
+        orig_yolo_echo = _FakeBaseWWTask.yolo_find_echo
+        cm, hooks = self._install_with_fake_base_task(_FakeBaseWWTask)
+        with cm:
+            try:
+                installed = hooks.install_hooks()
+                self.assertTrue(installed.get("echo_pickup_combat_guard"))
+
+                # 1. Exact NightmareNestTask post-combat sequence: walk_find_echo pollutes _in_combat,
+                #    then yolo_find_echo picks the echo without crashing in sleep_check()
+                t = _FakeBaseWWTask()
+                self.assertIsNone(t.walk_find_echo(time_out=5, backward_time=2.5))
+                self.assertFalse(t._in_combat)
+                self.assertFalse(t.skip_combat_check)
+
+                dropped, has_more = t.yolo_find_echo(turn=True, use_color=False, time_out=30)
+                self.assertTrue(dropped)
+                self.assertFalse(has_more)
+                self.assertEqual(t.picked, 1)
+                self.assertFalse(t._in_combat)
+                self.assertFalse(t.skip_combat_check)
+                # Subsequent sleep_check outside pickup works cleanly without raising
+                t.sleep_check()
+
+                # 2. Nested skip_combat_check=True is preserved on exit
+                t_nested = _FakeBaseWWTask()
+                t_nested.skip_combat_check = True
+                t_nested.yolo_find_echo()
+                self.assertTrue(t_nested.skip_combat_check)
+                self.assertFalse(t_nested._in_combat)
+
+                # 3. Exception inside yolo_find_echo propagates and still cleans _in_combat & skip_combat_check
+                t_stop = _FakeBaseWWTask(yolo_exc=TaskDisabledException("user stop"))
+                with self.assertRaises(TaskDisabledException):
+                    t_stop.yolo_find_echo()
+                self.assertFalse(t_stop._in_combat)
+                self.assertFalse(t_stop.skip_combat_check)
+            finally:
+                hooks.uninstall_hooks()
+
+        self.assertIs(_FakeBaseWWTask.walk_find_echo, orig_walk_echo)
+        self.assertIs(_FakeBaseWWTask.yolo_find_echo, orig_yolo_echo)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -449,6 +449,20 @@ def install_hooks(
         logger.debug("Skipping BaseWWTask.openF2Book hook: %s", e)
         installed["cloud_open_f2_book"] = False
 
+    # 8. BaseWWTask echo-pickup guard: isolate stale _in_combat from walk_find_echo / yolo_find_echo
+    try:
+        from src.task.BaseWWTask import BaseWWTask
+
+        orig_walk_find_echo = _ORIGINALS.get((BaseWWTask, "walk_find_echo"), BaseWWTask.walk_find_echo)
+        orig_yolo_find_echo = _ORIGINALS.get((BaseWWTask, "yolo_find_echo"), BaseWWTask.yolo_find_echo)
+
+        _patch(BaseWWTask, "walk_find_echo", _wrap_echo_pickup_method(orig_walk_find_echo, "walk_find_echo"))
+        _patch(BaseWWTask, "yolo_find_echo", _wrap_echo_pickup_method(orig_yolo_find_echo, "yolo_find_echo"))
+        installed["echo_pickup_combat_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseWWTask echo pickup guard: %s", e)
+        installed["echo_pickup_combat_guard"] = False
+
     _ACTIVE = True
     logger.info("Installed headless cloud runtime hooks: %s", installed)
     return installed
@@ -514,6 +528,53 @@ def _focus_cloud_game_surface(task_obj: Any) -> bool:
         except Exception as e:
             logger.debug("focus_game_surface failed: %s", e)
     return False
+
+
+def _reset_stale_combat_state(task_obj: Any, reason: str) -> None:
+    """Clear stale _in_combat outside combat_once so sleep_check() cannot raise NotInCombatException."""
+    reset_fn = getattr(task_obj, "reset_to_false", None)
+    if callable(reset_fn):
+        try:
+            reset_fn(reason=reason)
+            return
+        except TypeError:
+            try:
+                reset_fn(reason)
+                return
+            except Exception as err:
+                if _is_unrecoverable_task_error(err):
+                    raise
+                logger.debug("reset_to_false(%s) failed: %s", reason, err)
+        except Exception as err:
+            if _is_unrecoverable_task_error(err):
+                raise
+            logger.debug("reset_to_false(%s) failed: %s", reason, err)
+    if hasattr(task_obj, "_in_combat"):
+        try:
+            task_obj._in_combat = False
+        except Exception:
+            pass
+
+
+def _wrap_echo_pickup_method(orig_fn: Callable[..., Any], method_name: str) -> Callable[..., Any]:
+    """Guard post-combat echo pickup against stale _in_combat triggering sleep_check() crashes."""
+
+    def _safe_echo_pickup(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+        has_skip_attr = hasattr(self_task, "skip_combat_check") and not callable(
+            getattr(self_task, "skip_combat_check", None)
+        )
+        prev_skip = bool(getattr(self_task, "skip_combat_check", False)) if has_skip_attr else False
+        _reset_stale_combat_state(self_task, f"before {method_name}")
+        if has_skip_attr:
+            self_task.skip_combat_check = True
+        try:
+            return orig_fn(self_task, *args, **kwargs)
+        finally:
+            _reset_stale_combat_state(self_task, f"after {method_name}")
+            if has_skip_attr:
+                self_task.skip_combat_check = prev_skip
+
+    return _safe_echo_pickup
 
 
 def _try_llm_locate_feature(task_obj: Any, vision: Any, feature_name: str, box_cls: Any) -> Any:
