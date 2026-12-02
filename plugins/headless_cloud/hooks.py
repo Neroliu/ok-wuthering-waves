@@ -324,9 +324,196 @@ def install_hooks(
             logger.debug("Skipping FindFeature.wait_feature hook: %s", e)
             installed["llm_wait_feature"] = False
 
+    # 6. BaseWWTask.walk_to_treasure guard: skip/recover when stamina claim dialog is already open
+    try:
+        from src.task.BaseWWTask import BaseWWTask
+
+        orig_walk_to_treasure = _ORIGINALS.get((BaseWWTask, "walk_to_treasure"), BaseWWTask.walk_to_treasure)
+
+        def _claim_aware_walk_to_treasure(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            _refresh_task_frame(self_task)
+            if _task_has_claim_stamina(self_task):
+                logger.info("Stamina claim dialog already open before walk_to_treasure; skipping walk.")
+                log_info = getattr(self_task, "log_info", None)
+                if callable(log_info):
+                    log_info("claim stamina dialog already open, skipping walk_to_treasure")
+                return None
+            try:
+                return orig_walk_to_treasure(self_task, *args, **kwargs)
+            except Exception as err:
+                if _is_unrecoverable_task_error(err):
+                    raise
+                _refresh_task_frame(self_task)
+                if _task_has_claim_stamina(self_task):
+                    logger.info(
+                        "Stamina claim dialog detected after walk_to_treasure (%s); continuing to claim.",
+                        type(err).__name__,
+                    )
+                    log_info = getattr(self_task, "log_info", None)
+                    if callable(log_info):
+                        log_info("claim stamina dialog already open after walk_to_treasure, continuing")
+                    return None
+                raise
+
+        _patch(BaseWWTask, "walk_to_treasure", _claim_aware_walk_to_treasure)
+        installed["claim_aware_walk_to_treasure"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseWWTask.walk_to_treasure hook: %s", e)
+        installed["claim_aware_walk_to_treasure"] = False
+
+    # 7. BaseWWTask.openF2Book cloud-browser focus, Alt-hold timing, and retry guard
+    try:
+        from src.task.BaseWWTask import BaseWWTask
+
+        orig_open_f2_book = _ORIGINALS.get((BaseWWTask, "openF2Book"), BaseWWTask.openF2Book)
+
+        def _cloud_safe_open_f2_book(self_task: Any, feature: str = "gray_book_all_monsters") -> Any:
+            is_browser = getattr(self_task, "is_browser", None)
+            if not (callable(is_browser) and is_browser()):
+                return orig_open_f2_book(self_task, feature)
+
+            if hasattr(self_task, "reset_to_false"):
+                self_task.reset_to_false("opening book")
+            self_task.ensure_main()
+            key_cfg = getattr(self_task, "key_config", None) or {}
+            book_key = key_cfg.get("Guidebook Key", key_cfg.get("索拉指南", "f2"))
+            tr = getattr(self_task, "tr", lambda s: s)
+            self_task.log_info(tr("click {book_key} to open the book").format(book_key=book_key))
+
+            _focus_cloud_game_surface(self_task)
+
+            def _try_send_book_key(after_sleep: float = 4.0) -> None:
+                if self_task.in_team_and_world():
+                    self_task.send_key(book_key, after_sleep=after_sleep)
+                    self_task.log_info(tr("send {book_key} key to open").format(book_key=book_key))
+
+            def _try_alt_click_book(
+                rel_x: float = 0.77,
+                rel_y: float = 0.05,
+                alt_pre_sleep: float = 0.35,
+                alt_post_sleep: float = 0.15,
+                after_sleep: float = 4.0,
+            ) -> None:
+                if self_task.in_team_and_world():
+                    self_task.log_info(tr("send f2 key mouse key to open the book"))
+                    self_task.send_key_down("alt")
+                    try:
+                        self_task.sleep(alt_pre_sleep)
+                        self_task.click_relative(rel_x, rel_y)
+                        self_task.sleep(alt_post_sleep)
+                    finally:
+                        self_task.send_key_up("alt")
+                    self_task.sleep(after_sleep)
+
+            # Standard flow with cloud-friendly Alt hold duration
+            _try_send_book_key(after_sleep=4.0)
+            _try_alt_click_book(rel_x=0.77, rel_y=0.05, alt_pre_sleep=0.35, alt_post_sleep=0.15, after_sleep=4.0)
+            gray_book_boss = self_task.wait_book(feature)
+
+            # Cloud recovery retries if initial focus/RTT swallowed the first F2 and Alt+click
+            if not gray_book_boss:
+                for retry_idx in range(2):
+                    logger.warning(
+                        "openF2Book('%s') did not find guidebook in browser mode; retrying (%d/2).",
+                        feature,
+                        retry_idx + 1,
+                    )
+                    if not self_task.in_team_and_world():
+                        self_task.ensure_main()
+                    _focus_cloud_game_surface(self_task)
+                    if retry_idx == 0:
+                        _try_send_book_key(after_sleep=4.0)
+                    else:
+                        _try_alt_click_book(
+                            rel_x=0.775,
+                            rel_y=0.05,
+                            alt_pre_sleep=0.5,
+                            alt_post_sleep=0.2,
+                            after_sleep=4.0,
+                        )
+                    gray_book_boss = self_task.wait_book(feature)
+                    if gray_book_boss:
+                        break
+
+            if not gray_book_boss:
+                msg = tr("can't find gray_book_boss, make sure f2 is the hotkey for book")
+                self_task.log_error(msg, notify=True)
+                raise Exception(msg)
+            self_task.sleep(2)
+            self_task.click_box(gray_book_boss, after_sleep=1.5)
+            return gray_book_boss
+
+        _patch(BaseWWTask, "openF2Book", _cloud_safe_open_f2_book)
+        installed["cloud_open_f2_book"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseWWTask.openF2Book hook: %s", e)
+        installed["cloud_open_f2_book"] = False
+
     _ACTIVE = True
     logger.info("Installed headless cloud runtime hooks: %s", installed)
     return installed
+
+
+_UNRECOVERABLE_TASK_ERROR_NAMES = frozenset(
+    {
+        "TaskDisabledException",
+        "FinishedException",
+        "ServerMaintenanceError",
+        "CharDeadException",
+        "CharRevivedException",
+    }
+)
+
+
+def _is_unrecoverable_task_error(err: BaseException) -> bool:
+    if isinstance(err, ServerMaintenanceError):
+        return True
+    return type(err).__name__ in _UNRECOVERABLE_TASK_ERROR_NAMES
+
+
+def _refresh_task_frame(task_obj: Any) -> None:
+    next_frame = getattr(task_obj, "next_frame", None)
+    if callable(next_frame):
+        try:
+            next_frame()
+        except Exception as err:
+            if _is_unrecoverable_task_error(err):
+                raise
+            logger.debug("next_frame before claim check failed: %s", err)
+
+
+def _task_has_claim_stamina(task_obj: Any) -> bool:
+    checker = getattr(task_obj, "has_claim_stamina", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker())
+    except Exception as err:
+        if _is_unrecoverable_task_error(err):
+            raise
+        logger.debug("has_claim_stamina check failed: %s", err)
+        return False
+
+
+def _focus_cloud_game_surface(task_obj: Any) -> bool:
+    cap = None
+    dm = getattr(getattr(task_obj, "executor", None), "device_manager", None)
+    if dm is not None:
+        cap = getattr(dm, "capture_method", None)
+    if cap is None:
+        try:
+            from ok import og
+
+            cap = getattr(getattr(og, "device_manager", None), "capture_method", None)
+        except Exception:
+            cap = None
+    focus_fn = getattr(cap, "focus_game_surface", None)
+    if callable(focus_fn):
+        try:
+            return bool(focus_fn())
+        except Exception as e:
+            logger.debug("focus_game_surface failed: %s", e)
+    return False
 
 
 def _try_llm_locate_feature(task_obj: Any, vision: Any, feature_name: str, box_cls: Any) -> Any:

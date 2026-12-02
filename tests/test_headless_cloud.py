@@ -1738,5 +1738,230 @@ class TestSchedulerAndHttpApi(unittest.TestCase):
             self.assertEqual(g_put["data"]["config"]["Monthly Card Time"], 5)
 
 
+class TestTaskReliabilityHooks(unittest.TestCase):
+    def _install_with_fake_base_task(self, fake_base_cls):
+        import sys
+        import types
+        from unittest.mock import patch
+        from plugins.headless_cloud import hooks
+
+        fake_src = types.ModuleType("src")
+        fake_src_task = types.ModuleType("src.task")
+        fake_mod = types.ModuleType("src.task.BaseWWTask")
+        fake_mod.BaseWWTask = fake_base_cls
+        fake_src.task = fake_src_task
+        fake_src_task.BaseWWTask = fake_mod
+
+        cm = patch.dict(
+            sys.modules,
+            {
+                "src": fake_src,
+                "src.task": fake_src_task,
+                "src.task.BaseWWTask": fake_mod,
+            },
+        )
+        return cm, hooks
+
+    def test_walk_to_treasure_hook_skips_and_recovers_when_claim_dialog_open(self):
+        class WaitFailedException(Exception):
+            pass
+
+        class TaskDisabledException(Exception):
+            pass
+
+        class _FakeBaseWWTask:
+            def __init__(self, *, claim_states, walk_exc=None):
+                self._claim_states = list(claim_states)
+                self._walk_exc = walk_exc
+                self.walk_calls = 0
+                self.next_frame_calls = 0
+                self.logs = []
+
+            def next_frame(self):
+                self.next_frame_calls += 1
+
+            def log_info(self, msg):
+                self.logs.append(msg)
+
+            def has_claim_stamina(self):
+                if len(self._claim_states) > 1:
+                    return self._claim_states.pop(0)
+                return self._claim_states[0]
+
+            def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
+                self.walk_calls += 1
+                if self._walk_exc is not None:
+                    raise self._walk_exc
+                return "walked"
+
+            def openF2Book(self, feature="gray_book_all_monsters"):
+                return "orig_book"
+
+        orig_walk = _FakeBaseWWTask.walk_to_treasure
+        cm, hooks = self._install_with_fake_base_task(_FakeBaseWWTask)
+        with cm:
+            try:
+                installed = hooks.install_hooks()
+                self.assertTrue(installed.get("claim_aware_walk_to_treasure"))
+
+                # Case 1: claim dialog already open before walk -> skip walk completely
+                t1 = _FakeBaseWWTask(claim_states=[True], walk_exc=WaitFailedException("boom"))
+                self.assertIsNone(t1.walk_to_treasure())
+                self.assertEqual(t1.walk_calls, 0)
+                self.assertGreaterEqual(t1.next_frame_calls, 1)
+
+                # Case 2: dialog pops during walk and orig raises WaitFailedException -> recover
+                t2 = _FakeBaseWWTask(claim_states=[False, True], walk_exc=WaitFailedException("timeout"))
+                self.assertIsNone(t2.walk_to_treasure())
+                self.assertEqual(t2.walk_calls, 1)
+
+                # Case 3: genuine WaitFailedException with no claim dialog -> re-raise untouched
+                t3 = _FakeBaseWWTask(claim_states=[False, False], walk_exc=WaitFailedException("still in combat"))
+                with self.assertRaises(WaitFailedException):
+                    t3.walk_to_treasure()
+                self.assertEqual(t3.walk_calls, 1)
+
+                # Case 4: unrecoverable TaskDisabledException must NEVER be swallowed
+                t4 = _FakeBaseWWTask(claim_states=[False, True], walk_exc=TaskDisabledException("stopped"))
+                with self.assertRaises(TaskDisabledException):
+                    t4.walk_to_treasure()
+            finally:
+                hooks.uninstall_hooks()
+
+        self.assertIs(_FakeBaseWWTask.walk_to_treasure, orig_walk)
+
+    def test_open_f2_book_hook_focuses_and_retries_in_browser_mode(self):
+        class _FakeFocusCapture:
+            def __init__(self):
+                self.focus_calls = 0
+
+            def focus_game_surface(self):
+                self.focus_calls += 1
+                return True
+
+        class _FakeBaseWWTask:
+            def __init__(self, *, browser=True, open_on_attempt=3, capture=None):
+                self._browser = browser
+                self._open_on_attempt = open_on_attempt
+                self._attempts = 0
+                self._book_open = False
+                self.key_config = {"Guidebook Key": "f2"}
+                self.events = []
+                self.errors = []
+                self.orig_called = False
+                self.executor = type(
+                    "Exec",
+                    (),
+                    {"device_manager": type("DM", (), {"capture_method": capture})()},
+                )()
+
+            def is_browser(self):
+                return self._browser
+
+            def tr(self, text):
+                return text
+
+            def reset_to_false(self, key):
+                self.events.append(("reset", key))
+
+            def ensure_main(self):
+                self.events.append(("ensure_main",))
+
+            def log_info(self, msg):
+                self.events.append(("log_info", msg))
+
+            def log_error(self, msg, notify=False):
+                self.errors.append((msg, notify))
+
+            def in_team_and_world(self):
+                return not self._book_open
+
+            def sleep(self, sec):
+                self.events.append(("sleep", sec))
+
+            def send_key(self, key, after_sleep=0):
+                self.events.append(("send_key", key, after_sleep))
+                self._attempts += 1
+                if self._attempts >= self._open_on_attempt:
+                    self._book_open = True
+
+            def send_key_down(self, key):
+                self.events.append(("key_down", key))
+
+            def send_key_up(self, key):
+                self.events.append(("key_up", key))
+
+            def click_relative(self, x, y):
+                self.events.append(("click_rel", x, y))
+                self._attempts += 1
+                if self._attempts >= self._open_on_attempt:
+                    self._book_open = True
+
+            def wait_book(self, feature="gray_book_all_monsters"):
+                return f"BOX:{feature}" if self._book_open else None
+
+            def click_box(self, box, after_sleep=0):
+                self.events.append(("click_box", box, after_sleep))
+
+            def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
+                return None
+
+            def openF2Book(self, feature="gray_book_all_monsters"):
+                self.orig_called = True
+                return f"ORIG:{feature}"
+
+        orig_open = _FakeBaseWWTask.openF2Book
+        cm, hooks = self._install_with_fake_base_task(_FakeBaseWWTask)
+        with cm:
+            try:
+                installed = hooks.install_hooks()
+                self.assertTrue(installed.get("cloud_open_f2_book"))
+
+                # 1. Non-browser mode delegates straight to original openF2Book
+                t_desk = _FakeBaseWWTask(browser=False)
+                self.assertEqual(t_desk.openF2Book("gray_book_boss"), "ORIG:gray_book_boss")
+                self.assertTrue(t_desk.orig_called)
+
+                # 2. Browser mode: first F2 and first Alt+click fail; retry F2 (attempt #3) succeeds!
+                cap = _FakeFocusCapture()
+                t_cloud = _FakeBaseWWTask(browser=True, open_on_attempt=3, capture=cap)
+                box = t_cloud.openF2Book("gray_book_boss")
+                self.assertEqual(box, "BOX:gray_book_boss")
+                self.assertEqual(t_cloud.errors, [])  # no spurious notify=True error
+                self.assertGreaterEqual(cap.focus_calls, 2)
+                # Verify cloud-friendly Alt pre-click hold (>= 0.3s) and balanced key_down/key_up
+                key_downs = [e for e in t_cloud.events if e == ("key_down", "alt")]
+                key_ups = [e for e in t_cloud.events if e == ("key_up", "alt")]
+                self.assertEqual(len(key_downs), len(key_ups))
+                self.assertIn(("sleep", 0.35), t_cloud.events)
+                self.assertIn(("click_box", "BOX:gray_book_boss", 1.5), t_cloud.events)
+
+                # 3. Browser mode: if first 3 attempts fail, 4th attempt Alt+click(0.775, 0.05) succeeds
+                t_fourth = _FakeBaseWWTask(browser=True, open_on_attempt=4, capture=cap)
+                self.assertEqual(t_fourth.openF2Book("gray_book_boss"), "BOX:gray_book_boss")
+                self.assertEqual(t_fourth.errors, [])
+                self.assertIn(("click_rel", 0.775, 0.05), t_fourth.events)
+                self.assertIn(("sleep", 0.5), t_fourth.events)
+
+                # 4. Browser mode: if all 4 attempts fail, log_error(notify=True) and raise
+                t_fail = _FakeBaseWWTask(browser=True, open_on_attempt=99, capture=cap)
+                with self.assertRaises(Exception):
+                    t_fail.openF2Book("gray_book_boss")
+                self.assertEqual(len(t_fail.errors), 1)
+                self.assertTrue(t_fail.errors[0][1])
+
+                # 5. Browser mode: Alt key is always released in finally even if click_relative fails
+                t_boom = _FakeBaseWWTask(browser=True, open_on_attempt=99, capture=cap)
+                t_boom.click_relative = lambda x, y: (_ for _ in ()).throw(RuntimeError("click failed"))
+                with self.assertRaises(RuntimeError):
+                    t_boom.openF2Book("gray_book_boss")
+                self.assertIn(("key_down", "alt"), t_boom.events)
+                self.assertIn(("key_up", "alt"), t_boom.events)
+            finally:
+                hooks.uninstall_hooks()
+
+        self.assertIs(_FakeBaseWWTask.openF2Book, orig_open)
+
+
 if __name__ == "__main__":
     unittest.main()

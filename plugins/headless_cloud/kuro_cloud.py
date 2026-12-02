@@ -2741,6 +2741,12 @@ class KuroCloudManager:
                 # Dismiss any post-stream web notice/agreement overlay (similar to SRA confirm())
                 if st.get("popup_blocking"):
                     self.dismiss_popups(cap, popup_blocking=True, popup_hint=str(st.get("popup_hint") or ""), attempt=0)
+                focus_fn = getattr(cap, "focus_game_surface", None)
+                if callable(focus_fn):
+                    try:
+                        focus_fn()
+                    except Exception as e:
+                        logger.debug("focus_game_surface on in_game handoff failed: %s", e)
                 logger.info("Cloud game WebRTC stream is live; handing off to OK-WW tasks.")
                 return {"ok": True, "state": "in_game", "message": "已成功进入云游戏"}
 

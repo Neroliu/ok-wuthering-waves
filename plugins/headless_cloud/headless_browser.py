@@ -769,6 +769,52 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
     # ── Remote interaction & DOM inspection helpers (for Web UI, Operator API & KuroCloud) ──
 
+    def focus_game_surface(self) -> bool:
+        """Non-destructively focus the active cloud-game <video>/<canvas> element for keyboard input."""
+        if not self.connected():
+            return False
+
+        async def _act() -> bool:
+            page = self._page
+            if page is None:
+                return False
+            script = """() => {
+              try { window.focus(); } catch (e) {}
+              const candidates = Array.from(document.querySelectorAll('video, canvas'));
+              let best = null;
+              let bestArea = 0;
+              for (const el of candidates) {
+                const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                if (!r || r.width < 200 || r.height < 120) continue;
+                const area = r.width * r.height;
+                if (area > bestArea) {
+                  bestArea = area;
+                  best = el;
+                }
+              }
+              if (best) {
+                try {
+                  if (!best.hasAttribute('tabindex')) best.setAttribute('tabindex', '-1');
+                  best.focus({ preventScroll: true });
+                  return true;
+                } catch (e) {}
+              }
+              if (document.body && typeof document.body.focus === 'function') {
+                try { document.body.focus({ preventScroll: true }); } catch (e) {}
+              }
+              return false;
+            }"""
+            frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
+            for frame in frames:
+                try:
+                    if await frame.evaluate(script):
+                        return True
+                except Exception:
+                    continue
+            return False
+
+        return bool(self._run_quietly(_act(), timeout=3.0))
+
     def remote_click(self, x: float, y: float, button: str = "left", delay_ms: int = 30) -> bool:
         if not self.connected():
             return False
