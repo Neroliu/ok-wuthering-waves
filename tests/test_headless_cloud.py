@@ -2313,6 +2313,242 @@ class TestTaskReliabilityHooks(unittest.TestCase):
         self.assertIs(_FakeBaseWWTask.wait_login, orig_wait_login)
         self.assertIs(_FakeBaseWWTask.ensure_main, orig_ensure_main)
 
+    def test_dec_log_reliability_hooks_skip_dialog_overshoot_esc_monthly_card_and_beacon(self):
+        class CannotFindException(Exception):
+            pass
+
+        class WaitFailedException(Exception):
+            pass
+
+        class _FakeFocusCap:
+            def __init__(self):
+                self.focus_calls = 0
+
+            def focus_game_surface(self):
+                self.focus_calls += 1
+                return True
+
+        class _FakeBaseWWTask:
+            def __init__(self, *, browser=True, capture=None):
+                self._browser = browser
+                self.f_search_box = "f_box"
+                self.executor = type(
+                    "Exec",
+                    (),
+                    {"device_manager": type("DM", (), {"capture_method": capture})()},
+                )()
+                self.in_world = False
+                self.claim_open = False
+                self.skip_dialog_present = False
+                self.f_prompt_present = False
+                self.monthly_card_visible = False
+                self.monthly_card_dismiss_on_center = False
+                self.ocr_items = []
+                self.events = []
+                self.errors = []
+                self.walk_fail_count = 0
+                self.walk_calls = 0
+                self.walk_until_f_result = False
+                self.esc_cancel_exc = None
+                self.esc_closes_pause_menu = False
+                self.team_challenge_exc = None
+
+            def is_browser(self):
+                return self._browser
+
+            def next_frame(self):
+                pass
+
+            def sleep(self, sec):
+                self.events.append(("sleep", sec))
+
+            def log_info(self, msg):
+                self.events.append(("log_info", msg))
+
+            def log_error(self, msg, notify=False):
+                self.errors.append((msg, notify))
+
+            def in_team_and_world(self):
+                return self.in_world
+
+            def has_claim_stamina(self):
+                return self.claim_open
+
+            def click_skip_dialog_confirm(self):
+                self.events.append(("click_skip_dialog_confirm",))
+                if self.skip_dialog_present:
+                    self.skip_dialog_present = False
+                    return True
+                return False
+
+            def is_main(self, esc=True):
+                self.events.append(("orig_is_main", esc))
+                return self.in_world
+
+            def find_f_with_claim_text(self):
+                return self.f_prompt_present
+
+            def find_one(self, name, **kw):
+                if name == "pick_up_f_hcenter_vcenter":
+                    return self.f_prompt_present
+                return None
+
+            def send_key(self, key, after_sleep=0):
+                self.events.append(("send_key", key, after_sleep))
+                if key == "f" and self.f_prompt_present:
+                    self.claim_open = True
+                    self.f_prompt_present = False
+                elif key == "esc" and self.esc_closes_pause_menu:
+                    self.in_world = True
+
+            def click_relative(self, x, y, after_sleep=0):
+                self.events.append(("click_rel", x, y, after_sleep))
+                if self.monthly_card_dismiss_on_center and (x, y) == (0.50, 0.50):
+                    self.monthly_card_visible = False
+                    self.in_world = True
+
+            def walk_until_f(self, direction="w", time_out=1, raise_if_not_found=True, backward_time=0, **kw):
+                self.events.append(("walk_until_f", direction, time_out, backward_time, raise_if_not_found))
+                return self.walk_until_f_result
+
+            def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
+                self.walk_calls += 1
+                if self.walk_calls <= self.walk_fail_count:
+                    raise CannotFindException("cant find the f to enter")
+                return "walked"
+
+            def pick_f(self, handle_claim=True):
+                self.events.append(("orig_pick_f", handle_claim))
+                return None
+
+            def esc_cancel(self, send_esc=True):
+                self.events.append(("orig_esc_cancel", send_esc))
+                if self.esc_cancel_exc is not None:
+                    raise self.esc_cancel_exc
+                return None
+
+            def find_monthly_card(self):
+                return "MC" if self.monthly_card_visible else None
+
+            def handle_monthly_card(self):
+                self.events.append(("orig_handle_monthly_card",))
+                return self.monthly_card_visible
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return (x1, y1, x2, y2)
+
+            def ocr(self, box=None, log=False):
+                return list(self.ocr_items)
+
+            def click_team_challenge(self):
+                if self.team_challenge_exc is not None:
+                    raise self.team_challenge_exc
+                return "started"
+
+            def openF2Book(self, feature="gray_book_all_monsters"):
+                return None
+
+            def walk_find_echo(self, backward_time=1, time_out=3):
+                return None
+
+            def yolo_find_echo(self, use_color=False, turn=True, update_function=None, time_out=8, threshold=0.5):
+                return False, False
+
+            def ensure_main(self, esc=True, time_out=30):
+                return None
+
+        originals = {
+            name: getattr(_FakeBaseWWTask, name)
+            for name in ("is_main", "walk_to_treasure", "pick_f", "esc_cancel", "handle_monthly_card", "click_team_challenge")
+        }
+        cm, hooks = self._install_with_fake_base_task(_FakeBaseWWTask)
+        with cm:
+            try:
+                installed = hooks.install_hooks()
+                self.assertTrue(installed.get("is_main_skip_dialog_confirm"))
+                self.assertTrue(installed.get("tacet_f_and_esc_cancel_guard"))
+                self.assertTrue(installed.get("cloud_monthly_card_guard"))
+                self.assertTrue(installed.get("team_challenge_beacon_hint"))
+
+                # 1. Story-skip confirmation dialog inside is_main(esc=True)
+                t1 = _FakeBaseWWTask()
+                t1.skip_dialog_present = True
+                self.assertFalse(t1.is_main(esc=True))
+                self.assertFalse(t1.skip_dialog_present)
+                self.assertIn(("click_skip_dialog_confirm",), t1.events)
+                self.assertNotIn(("orig_is_main", True), t1.events)
+                # When already in world, skip_dialog_confirm is NOT called
+                t1.events.clear()
+                t1.in_world = True
+                self.assertTrue(t1.is_main(esc=True))
+                self.assertNotIn(("click_skip_dialog_confirm",), t1.events)
+
+                # 2. walk_to_treasure overshoot recovery via backward walk_until_f, and retry fallback
+                t2 = _FakeBaseWWTask()
+                t2.walk_fail_count = 1
+                t2.walk_until_f_result = True
+                self.assertIsNone(t2.walk_to_treasure())
+                self.assertIn(("walk_until_f", "w", 2, 1.8, False), t2.events)
+                self.assertEqual(t2.walk_calls, 1)
+
+                t2b = _FakeBaseWWTask()
+                t2b.walk_fail_count = 1
+                t2b.walk_until_f_result = False
+                self.assertEqual(t2b.walk_to_treasure(), "walked")
+                self.assertEqual(t2b.walk_calls, 2)
+
+                # 3. pick_f(handle_claim=False) retries dropped F, and esc_cancel never crashes in world
+                t3 = _FakeBaseWWTask(browser=True)
+                t3.f_prompt_present = True
+                self.assertTrue(t3.pick_f(handle_claim=False))
+                self.assertTrue(t3.claim_open)
+                self.assertIn(("send_key", "f", 1.2), t3.events)
+
+                t3b = _FakeBaseWWTask()
+                t3b.in_world = True
+                t3b.esc_cancel_exc = CannotFindException("can't find dialog left button")
+                self.assertIsNone(t3b.esc_cancel())
+                self.assertNotIn(("orig_esc_cancel", True), t3b.events)
+
+                t3c = _FakeBaseWWTask()
+                t3c.in_world = False
+                t3c.esc_cancel_exc = CannotFindException("can't find dialog left button")
+                t3c.esc_closes_pause_menu = True
+                self.assertIsNone(t3c.esc_cancel())
+                self.assertTrue(t3c.in_world)
+
+                # 4. handle_monthly_card cloud focus + center click recovery
+                cap = _FakeFocusCap()
+                t4 = _FakeBaseWWTask(browser=True, capture=cap)
+                t4.monthly_card_visible = True
+                t4.monthly_card_dismiss_on_center = True
+                self.assertTrue(t4.handle_monthly_card())
+                self.assertGreaterEqual(cap.focus_calls, 2)
+                self.assertFalse(t4.monthly_card_visible)
+                self.assertTrue(t4.in_world)
+                self.assertIn(("click_rel", 0.50, 0.50, 1.5), t4.events)
+
+                # 5. click_team_challenge locked beacon friendly error vs normal WaitFailedException
+                t5 = _FakeBaseWWTask()
+                t5.team_challenge_exc = WaitFailedException()
+                t5.ocr_items = [type("Box", (), {"name": "附近信标无法快速到达"})()]
+                with self.assertRaises(RuntimeError) as ctx:
+                    t5.click_team_challenge()
+                self.assertIn("附近信标无法快速到达", str(ctx.exception))
+                self.assertEqual(len(t5.errors), 1)
+                self.assertTrue(t5.errors[0][1])
+
+                t5b = _FakeBaseWWTask()
+                t5b.team_challenge_exc = WaitFailedException()
+                t5b.ocr_items = [type("Box", (), {"name": "其他文本"})()]
+                with self.assertRaises(WaitFailedException):
+                    t5b.click_team_challenge()
+            finally:
+                hooks.uninstall_hooks()
+
+        for name, orig_fn in originals.items():
+            self.assertIs(getattr(_FakeBaseWWTask, name), orig_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

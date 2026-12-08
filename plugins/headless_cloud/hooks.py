@@ -343,6 +343,7 @@ def install_hooks(
             installed["llm_wait_feature"] = False
 
     # 6. BaseWWTask.walk_to_treasure guard: skip/recover when stamina claim dialog is already open
+    #    or when cloud overshoot drops F during walk_until_f(time_out=2, backward_time=0)
     try:
         from src.task.BaseWWTask import BaseWWTask
 
@@ -352,9 +353,7 @@ def install_hooks(
             _refresh_task_frame(self_task)
             if _task_has_claim_stamina(self_task):
                 logger.info("Stamina claim dialog already open before walk_to_treasure; skipping walk.")
-                log_info = getattr(self_task, "log_info", None)
-                if callable(log_info):
-                    log_info("claim stamina dialog already open, skipping walk_to_treasure")
+                _task_log_info(self_task, "claim stamina dialog already open, skipping walk_to_treasure")
                 return None
             try:
                 return orig_walk_to_treasure(self_task, *args, **kwargs)
@@ -367,10 +366,49 @@ def install_hooks(
                         "Stamina claim dialog detected after walk_to_treasure (%s); continuing to claim.",
                         type(err).__name__,
                     )
-                    log_info = getattr(self_task, "log_info", None)
-                    if callable(log_info):
-                        log_info("claim stamina dialog already open after walk_to_treasure, continuing")
+                    _task_log_info(self_task, "claim stamina dialog already open after walk_to_treasure, continuing")
                     return None
+                # Recover from cloud-stream overshoot where do_walk_to_box found F, then
+                # walk_until_f(time_out=2, backward_time=0) walked past the flower and raised CannotFindException.
+                if type(err).__name__ == "CannotFindException":
+                    logger.warning(
+                        "walk_to_treasure raised %s (%s); stepping backward to recover F prompt.",
+                        type(err).__name__,
+                        err,
+                    )
+                    _task_log_info(self_task, "walk_to_treasure overshot F; backing up to recover")
+                    walk_until_f = getattr(self_task, "walk_until_f", None)
+                    recovered = False
+                    if callable(walk_until_f):
+                        try:
+                            recovered = bool(
+                                walk_until_f(
+                                    direction="w",
+                                    time_out=2,
+                                    backward_time=1.8,
+                                    raise_if_not_found=False,
+                                )
+                            )
+                        except Exception as rec_err:
+                            if _is_unrecoverable_task_error(rec_err):
+                                raise
+                            logger.debug("walk_to_treasure backward recovery error: %s", rec_err)
+                    _refresh_task_frame(self_task)
+                    if recovered or _task_has_claim_stamina(self_task):
+                        sleep_fn = getattr(self_task, "sleep", None)
+                        if callable(sleep_fn):
+                            sleep_fn(0.5)
+                        return None
+                    # One final full retry after stepping back so treasure_icon is back in front
+                    try:
+                        return orig_walk_to_treasure(self_task, *args, **kwargs)
+                    except Exception as retry_err:
+                        if _is_unrecoverable_task_error(retry_err):
+                            raise
+                        _refresh_task_frame(self_task)
+                        if _task_has_claim_stamina(self_task):
+                            return None
+                        raise
                 raise
 
         _patch(BaseWWTask, "walk_to_treasure", _claim_aware_walk_to_treasure)
@@ -511,6 +549,202 @@ def install_hooks(
         logger.debug("Skipping BaseWWTask.ensure_main hook: %s", e)
         installed["cloud_ensure_main_timeout"] = False
 
+    # 10. BaseWWTask.is_main guard: confirm accidental story-skip dialogs ("是否确认跳过？") instead of ESC looping
+    try:
+        from src.task.BaseWWTask import BaseWWTask
+
+        orig_is_main = _ORIGINALS.get((BaseWWTask, "is_main"), BaseWWTask.is_main)
+
+        def _skip_dialog_aware_is_main(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            esc = kwargs.get("esc", args[0] if args else True)
+            if esc and not _task_in_team_and_world(self_task):
+                click_skip = getattr(self_task, "click_skip_dialog_confirm", None)
+                if callable(click_skip):
+                    try:
+                        if click_skip():
+                            logger.info("Confirmed story-skip dialog inside is_main().")
+                            _task_log_info(self_task, "confirmed story-skip dialog inside is_main")
+                            return False
+                    except Exception as err:
+                        if _is_unrecoverable_task_error(err):
+                            raise
+                        logger.debug("click_skip_dialog_confirm inside is_main failed: %s", err)
+            return orig_is_main(self_task, *args, **kwargs)
+
+        _patch(BaseWWTask, "is_main", _skip_dialog_aware_is_main)
+        installed["is_main_skip_dialog_confirm"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseWWTask.is_main hook: %s", e)
+        installed["is_main_skip_dialog_confirm"] = False
+
+    # 11. BaseWWTask.pick_f & esc_cancel guard: retry dropped F before claim and never crash esc_cancel in world
+    try:
+        from src.task.BaseWWTask import BaseWWTask
+
+        orig_pick_f = _ORIGINALS.get((BaseWWTask, "pick_f"), BaseWWTask.pick_f)
+        orig_esc_cancel = _ORIGINALS.get((BaseWWTask, "esc_cancel"), BaseWWTask.esc_cancel)
+
+        def _cloud_safe_pick_f(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            res = orig_pick_f(self_task, *args, **kwargs)
+            handle_claim = kwargs.get("handle_claim", args[0] if args else True)
+            is_browser = getattr(self_task, "is_browser", None)
+            if handle_claim is False and callable(is_browser) and is_browser():
+                _refresh_task_frame(self_task)
+                if not _task_has_claim_stamina(self_task):
+                    sleep_fn = getattr(self_task, "sleep", None)
+                    if callable(sleep_fn):
+                        sleep_fn(0.8)
+                    _refresh_task_frame(self_task)
+                    if not _task_has_claim_stamina(self_task) and _task_has_f_prompt(self_task):
+                        logger.info("Retrying F press for stamina claim prompt in cloud browser mode.")
+                        _task_log_info(self_task, "retrying F press to open stamina claim dialog")
+                        send_key = getattr(self_task, "send_key", None)
+                        if callable(send_key):
+                            send_key("f", after_sleep=1.2)
+                            return True
+            return res
+
+        def _safe_esc_cancel(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            send_esc = kwargs.get("send_esc", args[0] if args else True)
+            _refresh_task_frame(self_task)
+            if _task_in_team_and_world(self_task):
+                logger.info("esc_cancel skipped: already in team and world with no modal dialog open.")
+                _task_log_info(self_task, "esc_cancel skipped: already in world (no dialog open)")
+                return None
+            try:
+                return orig_esc_cancel(self_task, *args, **kwargs)
+            except Exception as err:
+                if _is_unrecoverable_task_error(err):
+                    raise
+                if type(err).__name__ == "CannotFindException":
+                    _refresh_task_frame(self_task)
+                    if _task_in_team_and_world(self_task):
+                        logger.info("esc_cancel recovered: already back in team and world.")
+                        return None
+                    if send_esc:
+                        send_key = getattr(self_task, "send_key", None)
+                        if callable(send_key):
+                            send_key("esc", after_sleep=1)
+                            _refresh_task_frame(self_task)
+                            if _task_in_team_and_world(self_task):
+                                logger.info("esc_cancel recovered: closed stray pause menu with ESC.")
+                                _task_log_info(self_task, "esc_cancel recovered from pause menu")
+                                return None
+                raise
+
+        _patch(BaseWWTask, "pick_f", _cloud_safe_pick_f)
+        _patch(BaseWWTask, "esc_cancel", _safe_esc_cancel)
+        installed["tacet_f_and_esc_cancel_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseWWTask pick_f/esc_cancel hook: %s", e)
+        installed["tacet_f_and_esc_cancel_guard"] = False
+
+    # 12. BaseWWTask.handle_monthly_card cloud-browser focus & center-click/space fallback
+    try:
+        from src.task.BaseWWTask import BaseWWTask
+
+        orig_handle_monthly_card = _ORIGINALS.get(
+            (BaseWWTask, "handle_monthly_card"), BaseWWTask.handle_monthly_card
+        )
+
+        def _cloud_safe_handle_monthly_card(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            is_browser = getattr(self_task, "is_browser", None)
+            if not (callable(is_browser) and is_browser()):
+                return orig_handle_monthly_card(self_task, *args, **kwargs)
+
+            find_mc = getattr(self_task, "find_monthly_card", None)
+            if callable(find_mc):
+                try:
+                    if find_mc() is not None:
+                        _focus_cloud_game_surface(self_task)
+                except Exception as err:
+                    if _is_unrecoverable_task_error(err):
+                        raise
+
+            handled = orig_handle_monthly_card(self_task, *args, **kwargs)
+            if handled:
+                _refresh_task_frame(self_task)
+                still_mc = False
+                if not _task_in_team_and_world(self_task) and callable(find_mc):
+                    try:
+                        still_mc = find_mc() is not None
+                    except Exception as err:
+                        if _is_unrecoverable_task_error(err):
+                            raise
+                if still_mc:
+                    logger.warning(
+                        "Monthly card still visible after default (0.50, 0.89) clicks in cloud mode; "
+                        "retrying with surface focus, center click, and Space."
+                    )
+                    _task_log_info(self_task, "monthly_card stuck in cloud mode; trying focus + center click + space")
+                    _focus_cloud_game_surface(self_task)
+                    click_rel = getattr(self_task, "click_relative", None)
+                    send_key = getattr(self_task, "send_key", None)
+                    steps: list[tuple[str, Any]] = [
+                        ("click", (0.50, 0.50)),
+                        ("key", "space"),
+                        ("click", (0.50, 0.50)),
+                        ("click", (0.50, 0.89)),
+                    ]
+                    for kind, payload in steps:
+                        if kind == "click" and callable(click_rel):
+                            click_rel(payload[0], payload[1], after_sleep=1.5)
+                        elif kind == "key" and callable(send_key):
+                            send_key(payload, after_sleep=1.5)
+                        _refresh_task_frame(self_task)
+                        if _task_in_team_and_world(self_task):
+                            break
+                        if callable(find_mc):
+                            try:
+                                if find_mc() is None:
+                                    break
+                            except Exception as err:
+                                if _is_unrecoverable_task_error(err):
+                                    raise
+            return handled
+
+        _patch(BaseWWTask, "handle_monthly_card", _cloud_safe_handle_monthly_card)
+        installed["cloud_monthly_card_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseWWTask.handle_monthly_card hook: %s", e)
+        installed["cloud_monthly_card_guard"] = False
+
+    # 13. BaseWWTask.click_team_challenge friendly error when target beacon/tacet field is locked
+    try:
+        from src.task.BaseWWTask import BaseWWTask
+
+        orig_click_team_challenge = _ORIGINALS.get(
+            (BaseWWTask, "click_team_challenge"), BaseWWTask.click_team_challenge
+        )
+
+        def _beacon_aware_click_team_challenge(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return orig_click_team_challenge(self_task, *args, **kwargs)
+            except Exception as err:
+                if _is_unrecoverable_task_error(err):
+                    raise
+                locked_hint = _detect_locked_beacon_hint(self_task)
+                if locked_hint:
+                    msg = (
+                        f"当前配置的目标无音区/副本附近信标尚未解锁（界面提示：{locked_hint}），"
+                        "请修改该账号的「刷第几个无音区」配置或在游戏内解锁附近信标"
+                    )
+                    logger.error(msg)
+                    log_error = getattr(self_task, "log_error", None)
+                    if callable(log_error):
+                        try:
+                            log_error(msg, notify=True)
+                        except Exception:
+                            pass
+                    raise RuntimeError(msg) from err
+                raise
+
+        _patch(BaseWWTask, "click_team_challenge", _beacon_aware_click_team_challenge)
+        installed["team_challenge_beacon_hint"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseWWTask.click_team_challenge hook: %s", e)
+        installed["team_challenge_beacon_hint"] = False
+
     _ACTIVE = True
     logger.info("Installed headless cloud runtime hooks: %s", installed)
     return installed
@@ -555,6 +789,77 @@ def _task_has_claim_stamina(task_obj: Any) -> bool:
             raise
         logger.debug("has_claim_stamina check failed: %s", err)
         return False
+
+
+def _task_in_team_and_world(task_obj: Any) -> bool:
+    checker = getattr(task_obj, "in_team_and_world", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker())
+    except Exception as err:
+        if _is_unrecoverable_task_error(err):
+            raise
+        logger.debug("in_team_and_world check failed: %s", err)
+        return False
+
+
+def _task_has_f_prompt(task_obj: Any) -> bool:
+    find_claim = getattr(task_obj, "find_f_with_claim_text", None)
+    if callable(find_claim):
+        try:
+            if find_claim():
+                return True
+        except Exception as err:
+            if _is_unrecoverable_task_error(err):
+                raise
+    find_one = getattr(task_obj, "find_one", None)
+    if callable(find_one):
+        try:
+            f_box = getattr(task_obj, "f_search_box", None)
+            if f_box is not None:
+                return bool(find_one("pick_up_f_hcenter_vcenter", box=f_box, threshold=0.72))
+            return bool(find_one("pick_up_f_hcenter_vcenter", threshold=0.72))
+        except Exception as err:
+            if _is_unrecoverable_task_error(err):
+                raise
+    return False
+
+
+_LOCKED_BEACON_HINTS = (
+    "附近信标无法快速到达",
+    "无法快速到达",
+    "信标尚未解锁",
+    "未解锁信标",
+    "cannot fast travel",
+    "unable to fast travel",
+)
+
+
+def _detect_locked_beacon_hint(task_obj: Any) -> str:
+    ocr_fn = getattr(task_obj, "ocr", None)
+    if not callable(ocr_fn):
+        return ""
+    try:
+        box_fn = getattr(task_obj, "box_of_screen", None)
+        if callable(box_fn):
+            roi = box_fn(0.64, 0.76, 0.99, 0.97)
+            boxes = ocr_fn(box=roi, log=False) or []
+        else:
+            boxes = ocr_fn(log=False) or []
+    except Exception as err:
+        if _is_unrecoverable_task_error(err):
+            raise
+        logger.debug("Locked beacon OCR check failed: %s", err)
+        return ""
+
+    for item in boxes:
+        text = str(getattr(item, "name", item) or "").strip()
+        lowered = text.lower()
+        for hint in _LOCKED_BEACON_HINTS:
+            if hint in lowered or hint in text:
+                return text
+    return ""
 
 
 def _focus_cloud_game_surface(task_obj: Any) -> bool:
