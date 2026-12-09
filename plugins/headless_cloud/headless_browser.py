@@ -252,8 +252,16 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             self.config.get("profile_root", "cache/playwright_headless"),
             self.account_tag,
         )
+        self.cdp_url = (
+            self.config.get("cdp_url")
+            or os.environ.get("OKWW_CDP_URL")
+            or os.environ.get("CGM_BROWSER_CDP_URL")
+            or ""
+        ).strip()
 
         self.playwright = None
+        self._cdp_browser = None
+        self._owns_browser = True
         self.browser = None
         self.page = None
         self._cdp = None
@@ -335,6 +343,15 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             raise
 
     async def _launch_with_recovery_async(self) -> None:
+        if self.cdp_url:
+            try:
+                await self._launch_browser_async()
+            except Exception as first_err:
+                logger.warning("Initial CDP browser attach failed (%s); retrying once...", first_err)
+                await self._close_async()
+                await asyncio.sleep(0.5)
+                await self._launch_browser_async()
+            return
         try:
             await self._launch_browser_async()
         except Exception as first_err:
@@ -353,65 +370,79 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self.playwright = await async_playwright().start()
         self._loopback_origins = set()
         self._last_http_error = None
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-
         width, height = self._size
-        args = build_chromium_launch_args(
-            width,
-            height,
-            headless=self.headless,
-            mute_audio=self.mute_audio,
-            extra_args=list(self.config.get("args") or []),
-        )
 
-        common_kwargs: dict[str, Any] = {
-            "user_data_dir": str(self.profile_dir),
-            "headless": self.headless,
-            "args": args,
-            "viewport": {"width": width, "height": height},
-            "device_scale_factor": 1,
-            "locale": "zh-CN",
-            "ignore_https_errors": False,
-        }
-
-        executable_path = (self.config.get("executable_path") or "").strip()
-        if not executable_path and sys.platform != "win32":
-            for candidate in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
-                if os.path.isfile(candidate):
-                    executable_path = candidate
-                    break
-
-        launch_errors: list[str] = []
-        if executable_path:
-            try:
-                logger.info("Launching Chromium via executable_path=%s", executable_path)
-                self.browser = await self.playwright.chromium.launch_persistent_context(
-                    executable_path=executable_path, **common_kwargs
+        if self.cdp_url:
+            logger.info("Connecting to external shared Chromium via CDP: %s", self.cdp_url)
+            self._cdp_browser = await self.playwright.chromium.connect_over_cdp(self.cdp_url)
+            self._owns_browser = False
+            if self._cdp_browser.contexts:
+                self.browser = self._cdp_browser.contexts[0]
+            else:
+                self.browser = await self._cdp_browser.new_context(
+                    viewport={"width": width, "height": height},
+                    device_scale_factor=1,
+                    locale="zh-CN",
                 )
-            except Exception as e:
-                launch_errors.append(f"executable_path({executable_path}): {e}")
         else:
-            channels = list(self.config.get("channels") or ["msedge", "chrome", "chromium"])
-            for channel in channels:
-                try:
-                    logger.info("Attempting Playwright persistent context channel=%s", channel)
-                    self.browser = await self.playwright.chromium.launch_persistent_context(
-                        channel=channel, **common_kwargs
-                    )
-                    logger.info("Launched browser with channel=%s", channel)
-                    break
-                except Exception as e:
-                    launch_errors.append(f"channel({channel}): {e}")
-                    logger.warning("Failed to launch channel %s: %s", channel, e)
-            if self.browser is None:
-                try:
-                    logger.info("Falling back to bundled Playwright Chromium")
-                    self.browser = await self.playwright.chromium.launch_persistent_context(**common_kwargs)
-                except Exception as e:
-                    launch_errors.append(f"bundled: {e}")
+            self._owns_browser = True
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+            args = build_chromium_launch_args(
+                width,
+                height,
+                headless=self.headless,
+                mute_audio=self.mute_audio,
+                extra_args=list(self.config.get("args") or []),
+            )
 
-        if self.browser is None:
-            raise CaptureException("Failed to launch Chromium browser: " + "; ".join(launch_errors))
+            common_kwargs: dict[str, Any] = {
+                "user_data_dir": str(self.profile_dir),
+                "headless": self.headless,
+                "args": args,
+                "viewport": {"width": width, "height": height},
+                "device_scale_factor": 1,
+                "locale": "zh-CN",
+                "ignore_https_errors": False,
+            }
+
+            executable_path = (self.config.get("executable_path") or "").strip()
+            if not executable_path and sys.platform != "win32":
+                for candidate in ("/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
+                    if os.path.isfile(candidate):
+                        executable_path = candidate
+                        break
+
+            launch_errors: list[str] = []
+            if executable_path:
+                try:
+                    logger.info("Launching Chromium via executable_path=%s", executable_path)
+                    self.browser = await self.playwright.chromium.launch_persistent_context(
+                        executable_path=executable_path, **common_kwargs
+                    )
+                except Exception as e:
+                    launch_errors.append(f"executable_path({executable_path}): {e}")
+            else:
+                channels = list(self.config.get("channels") or ["msedge", "chrome", "chromium"])
+                for channel in channels:
+                    try:
+                        logger.info("Attempting Playwright persistent context channel=%s", channel)
+                        self.browser = await self.playwright.chromium.launch_persistent_context(
+                            channel=channel, **common_kwargs
+                        )
+                        logger.info("Launched browser with channel=%s", channel)
+                        break
+                    except Exception as e:
+                        launch_errors.append(f"channel({channel}): {e}")
+                        logger.warning("Failed to launch channel %s: %s", channel, e)
+                if self.browser is None:
+                    try:
+                        logger.info("Falling back to bundled Playwright Chromium")
+                        self.browser = await self.playwright.chromium.launch_persistent_context(**common_kwargs)
+                    except Exception as e:
+                        launch_errors.append(f"bundled: {e}")
+
+            if self.browser is None:
+                raise CaptureException("Failed to launch Chromium browser: " + "; ".join(launch_errors))
 
         # Inject pointer-lock policy
         pointer_lock_mode = self.config.get("fake_pointer_lock", True)
@@ -494,16 +525,22 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             self._cdp = None
         if self.page is not None:
             try:
-                await self.page.close()
+                if not self._owns_browser and self.browser is not None and len(self.browser.pages) <= 1:
+                    # Keep the shared external Chromium alive by parking its last tab on about:blank
+                    await self.page.goto("about:blank", timeout=5000)
+                else:
+                    await self.page.close()
             except Exception:
                 pass
             self.page = None
         if self.browser is not None:
-            try:
-                await self.browser.close()
-            except Exception:
-                pass
+            if self._owns_browser:
+                try:
+                    await self.browser.close()
+                except Exception:
+                    pass
             self.browser = None
+        self._cdp_browser = None
         if self.playwright is not None:
             try:
                 await self.playwright.stop()

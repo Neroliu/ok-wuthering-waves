@@ -48,6 +48,7 @@ DEFAULT_PLUGIN_SETTINGS: dict[str, Any] = {
         "fake_pointer_lock": True,
         "account_tag": "default",
         "profile_root": "cache/playwright_headless",
+        "cdp_url": "",
         "navigation_timeout": 60,
         "queue_timeout": 3600,
         "isolate_task_worker": True,
@@ -224,6 +225,10 @@ class PluginSettingsStore:
             data["cloud"]["mute_audio"] = _parse_bool(env["OKWW_MUTE_AUDIO"])
         if env.get("OKWW_BROWSER_PATH"):
             data["cloud"]["executable_path"] = env["OKWW_BROWSER_PATH"].strip()
+        if env.get("OKWW_CDP_URL") or env.get("CGM_BROWSER_CDP_URL"):
+            data["cloud"]["cdp_url"] = (env.get("OKWW_CDP_URL") or env.get("CGM_BROWSER_CDP_URL") or "").strip()
+        if env.get("OKWW_PROFILE_ROOT"):
+            data["cloud"]["profile_root"] = env["OKWW_PROFILE_ROOT"].strip()
         if env.get("OKWW_ACCOUNT_TAG"):
             data["cloud"]["account_tag"] = env["OKWW_ACCOUNT_TAG"].strip()
         if env.get("OKWW_ISOLATE_TASK_WORKER") is not None:
@@ -345,6 +350,8 @@ def build_headless_ok_config(
     browser_cfg["fake_pointer_lock"] = bool(cloud.get("fake_pointer_lock", True))
     browser_cfg["account_tag"] = cloud.get("account_tag") or "default"
     browser_cfg["profile_root"] = cloud.get("profile_root") or "cache/playwright_headless"
+    if cloud.get("cdp_url"):
+        browser_cfg["cdp_url"] = cloud["cdp_url"]
     browser_cfg["navigation_timeout"] = int(cloud.get("navigation_timeout", 60))
     if cloud.get("executable_path"):
         browser_cfg["executable_path"] = cloud["executable_path"]
