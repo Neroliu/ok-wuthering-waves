@@ -80,6 +80,13 @@ FAKE_POINTER_LOCK_JS = """() => {
 }"""
 
 BLOCK_POINTER_LOCK_JS = """() => {
+  if (window.__okBlockPointerLockInstalled) {
+    if (document.pointerLockElement && document.exitPointerLock) {
+      document.exitPointerLock();
+    }
+    return true;
+  }
+  window.__okBlockPointerLockInstalled = true;
   const blocked = function () {
     return Promise.reject(new DOMException(
       'Pointer Lock is disabled in headless mode.',
@@ -132,7 +139,7 @@ except ImportError:
 
 
 def sanitize_account_tag(account_tag: str) -> str:
-    safe = re.sub(r'[\\/:*?"<>|\s]+', "_", (account_tag or "").strip())
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", (account_tag or "").strip()).strip("_")
     return safe or "default"
 
 
@@ -252,16 +259,20 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             self.config.get("profile_root", "cache/playwright_headless"),
             self.account_tag,
         )
-        self.cdp_url = (
-            self.config.get("cdp_url")
-            or os.environ.get("OKWW_CDP_URL")
-            or os.environ.get("CGM_BROWSER_CDP_URL")
-            or ""
-        ).strip()
+        if "cdp_url" in self.config:
+            raw_cdp = self.config.get("cdp_url") or ""
+        elif "OKWW_CDP_URL" in os.environ:
+            raw_cdp = os.environ.get("OKWW_CDP_URL") or ""
+        elif "CGM_BROWSER_CDP_URL" in os.environ:
+            raw_cdp = os.environ.get("CGM_BROWSER_CDP_URL") or ""
+        else:
+            raw_cdp = ""
+        self.cdp_url = str(raw_cdp).strip()
 
         self.playwright = None
         self._cdp_browser = None
         self._owns_browser = True
+        self._init_script_keys: set[str] = set()
         self.browser = None
         self.page = None
         self._cdp = None
@@ -444,19 +455,28 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             if self.browser is None:
                 raise CaptureException("Failed to launch Chromium browser: " + "; ".join(launch_errors))
 
-        # Inject pointer-lock policy
+        # Inject pointer-lock policy (deduplicated & idempotent across shared CDP reconnects)
         pointer_lock_mode = self.config.get("fake_pointer_lock", True)
-        if pointer_lock_mode is True:
+        if pointer_lock_mode is True and "fake_pointer_lock" not in self._init_script_keys:
             await self.browser.add_init_script(script=f"({FAKE_POINTER_LOCK_JS})()")
-        elif pointer_lock_mode == "block":
+            self._init_script_keys.add("fake_pointer_lock")
+        elif pointer_lock_mode == "block" and "block_pointer_lock" not in self._init_script_keys:
             await self.browser.add_init_script(script=f"({BLOCK_POINTER_LOCK_JS})()")
+            self._init_script_keys.add("block_pointer_lock")
 
-        # Inject WebRTC PeerConnection registry before navigating
-        if self.capture_mode == "webrtc":
+        # Inject WebRTC PeerConnection registry before navigating (idempotent guard)
+        if self.capture_mode == "webrtc" and "webrtc_registry" not in self._init_script_keys:
             try:
                 from ok.device.capture_methods.browser_webrtc import PEER_CONNECTION_REGISTRY_JS
 
-                await self.browser.add_init_script(script=f"({PEER_CONNECTION_REGISTRY_JS})()")
+                guarded_webrtc_js = (
+                    "(() => { if (!window.__okHeadlessWebRtcPatched) { "
+                    "window.__okHeadlessWebRtcPatched = true; "
+                    f"({PEER_CONNECTION_REGISTRY_JS})(); "
+                    "} })();"
+                )
+                await self.browser.add_init_script(script=guarded_webrtc_js)
+                self._init_script_keys.add("webrtc_registry")
             except ImportError:
                 logger.warning("ok.device.capture_methods.browser_webrtc unavailable; using screenshot capture.")
                 self.capture_mode = "screenshot"
@@ -510,7 +530,12 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             try:
                 from ok.device.capture_methods.browser_webrtc import PEER_CONNECTION_REGISTRY_JS
 
-                await self.page.evaluate(PEER_CONNECTION_REGISTRY_JS)
+                await self.page.evaluate(
+                    "() => { if (!window.__okHeadlessWebRtcPatched) { "
+                    "window.__okHeadlessWebRtcPatched = true; "
+                    f"({PEER_CONNECTION_REGISTRY_JS})(); "
+                    "} }"
+                )
             except Exception:
                 pass
 
@@ -518,6 +543,11 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
     async def _close_async(self) -> None:
         if self._cdp is not None:
+            if not self._owns_browser:
+                try:
+                    await self._cdp.send("Emulation.clearDeviceMetricsOverride")
+                except Exception:
+                    pass
             try:
                 await self._cdp.detach()
             except Exception:
@@ -541,6 +571,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                     pass
             self.browser = None
         self._cdp_browser = None
+        self._init_script_keys.clear()
         if self.playwright is not None:
             try:
                 await self.playwright.stop()
@@ -565,6 +596,11 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             self.loop.call_soon_threadsafe(self.loop.stop)
         if self.loop_thread.is_alive():
             self.loop_thread.join(timeout=3.0)
+        if not self.loop.is_running() and not self.loop.is_closed():
+            try:
+                self.loop.close()
+            except Exception:
+                pass
         self._frame_source = None
 
     # ── Frame capture (OK-WW BaseCaptureMethod interface) ──
@@ -812,7 +848,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             return False
 
         async def _act() -> bool:
-            page = self._page
+            page = self.page
             if page is None:
                 return False
             script = """() => {

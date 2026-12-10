@@ -11,7 +11,9 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -34,6 +36,7 @@ from plugins.headless_cloud.config_overlay import (
     mask_secret,
 )
 from plugins.headless_cloud.headless_browser import (
+    HeadlessBrowserCaptureMethod,
     PROFILE_LOCK_FILES,
     build_chromium_launch_args,
     clean_profile_locks,
@@ -51,7 +54,7 @@ from plugins.headless_cloud.llm_vision import LlmVision
 from plugins.headless_cloud.notifier import CloudNotifier
 from plugins.headless_cloud.runtime import HeadlessRuntime
 from plugins.headless_cloud.scheduler import DailyScheduler
-from plugins.headless_cloud.server import HeadlessApiService
+from plugins.headless_cloud.server import HeadlessApiService, create_starlette_app
 from plugins.headless_cloud.win32_compat import install_win32_compat, posix_check_mutex, release_posix_mutex
 
 
@@ -2548,6 +2551,392 @@ class TestTaskReliabilityHooks(unittest.TestCase):
 
         for name, orig_fn in originals.items():
             self.assertIs(getattr(_FakeBaseWWTask, name), orig_fn)
+
+
+class TestCloudGameManagerIntegrationFixes(unittest.TestCase):
+    def test_sanitize_account_tag_ascii_contract(self):
+        self.assertEqual(sanitize_account_tag("my / acc:1"), "my_acc_1")
+        self.assertEqual(sanitize_account_tag("user.1+test"), "user_1_test")
+        self.assertEqual(sanitize_account_tag("__acc-01__"), "acc-01")
+        self.assertEqual(sanitize_account_tag("测试账号"), "default")
+        self.assertEqual(sanitize_account_tag("   "), "default")
+
+    def test_env_overrides_are_memory_only_and_empty_cdp_disables_cdp(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "headless_cloud.json"
+            # Pre-seed a stale cdp_url on disk
+            cfg_path.write_text(
+                json.dumps({"cloud": {"cdp_url": "http://127.0.0.1:9222", "isolate_task_worker": True}}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "OKWW_CDP_URL": "http://127.0.0.1:9333",
+                    "OKWW_ISOLATE_TASK_WORKER": "false",
+                    "OKWW_HOST": "127.0.0.1",
+                    "OKWW_PORT": "15074",
+                    "OKWW_PROFILE_ROOT": "/tmp/cgm_profiles/okww",
+                    "OKWW_BROWSER_PATH": "/usr/local/bin/chromium-container",
+                },
+                clear=False,
+            ):
+                store = PluginSettingsStore(path=cfg_path)
+                eff = store.get()
+                self.assertEqual(eff["cloud"]["cdp_url"], "http://127.0.0.1:9333")
+                self.assertFalse(eff["cloud"]["isolate_task_worker"])
+                self.assertEqual(eff["server"]["host"], "127.0.0.1")
+                self.assertEqual(eff["server"]["port"], 15074)
+                self.assertEqual(eff["cloud"]["profile_root"], "/tmp/cgm_profiles/okww")
+                self.assertEqual(eff["cloud"]["executable_path"], "/usr/local/bin/chromium-container")
+
+                # Saving an unrelated setting must NOT persist env overrides to disk
+                store.update(
+                    {
+                        "notify": {"cooldown_seconds": 120},
+                        "cloud": {"cdp_url": "http://127.0.0.1:9333", "account_tag": "acc1"},
+                    }
+                )
+                on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(on_disk["notify"]["cooldown_seconds"], 120)
+                self.assertEqual(on_disk["cloud"]["account_tag"], "acc1")
+                self.assertEqual(on_disk["cloud"]["cdp_url"], "http://127.0.0.1:9222")
+                self.assertTrue(on_disk["cloud"]["isolate_task_worker"])
+                self.assertEqual(on_disk["server"]["host"], "0.0.0.0")
+                self.assertEqual(on_disk["server"]["port"], 5074)
+
+            # Explicit empty OKWW_CDP_URL="" disables CDP even when disk had a stale cdp_url
+            with mock.patch.dict(os.environ, {"OKWW_CDP_URL": ""}, clear=False):
+                store2 = PluginSettingsStore(path=cfg_path)
+                self.assertEqual(store2.get()["cloud"]["cdp_url"], "")
+                ok_cfg = build_headless_ok_config({"browser": {}}, store2.get())
+                self.assertEqual(ok_cfg["browser"]["cdp_url"], "")
+
+                cap = HeadlessBrowserCaptureMethod(ok_cfg["browser"], threading.Event())
+                try:
+                    self.assertEqual(cap.cdp_url, "")
+                finally:
+                    cap.close()
+
+    def test_zero_repo_dir_writes_configs_and_logs_redirection(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_dir = Path(td) / "game_configs"
+            log_dir = Path(td) / "game_logs"
+            rt = HeadlessRuntime(configs_dir=cfg_dir, logs_dir=log_dir)
+            self.assertEqual(rt.settings_store.path, cfg_dir / "headless_cloud.json")
+            self.assertEqual(rt.settings_store.key_path, cfg_dir / ".headless_cloud.key")
+            self.assertEqual(rt.cloud.key_path, cfg_dir / ".headless_cloud.key")
+            self.assertEqual(rt.llm_vision.debug_dir, log_dir / "llm_vision")
+
+            ok_cfg = build_headless_ok_config(
+                {
+                    "config_folder": "configs",
+                    "log_file": "logs/ok-ww.log",
+                    "error_log_file": "logs/ok-ww_error.log",
+                    "screenshots_folder": "screenshots",
+                    "browser": {},
+                },
+                rt.settings_store.get(),
+                configs_dir=cfg_dir,
+                logs_dir=log_dir,
+            )
+            self.assertEqual(ok_cfg["config_folder"], str(cfg_dir.resolve()))
+            self.assertEqual(ok_cfg["log_file"], str((log_dir / "ok-ww.log").resolve()))
+            self.assertEqual(ok_cfg["error_log_file"], str((log_dir / "ok-ww_error.log").resolve()))
+            self.assertEqual(ok_cfg["screenshots_folder"], str((log_dir / "screenshots").resolve()))
+
+    def test_focus_game_surface_uses_self_page_and_cdp_close_clears_emulation(self):
+        import asyncio
+
+        cap = HeadlessBrowserCaptureMethod({"cdp_url": "http://127.0.0.1:9222"}, threading.Event())
+        try:
+            events: list[tuple[str, Any]] = []
+
+            class _FakeFrame:
+                async def evaluate(self, script: str):
+                    events.append(("focus_eval", "querySelectorAll" in script))
+                    return True
+
+            class _FakePage:
+                def __init__(self):
+                    self.main_frame = _FakeFrame()
+                    self.frames = [self.main_frame]
+
+                def is_closed(self) -> bool:
+                    return False
+
+                async def goto(self, url: str, timeout: int = 5000):
+                    events.append(("goto", url))
+
+                async def close(self):
+                    events.append(("page_close", None))
+
+            class _FakeCdp:
+                async def send(self, method: str, params=None):
+                    events.append(("cdp_send", method))
+
+                async def detach(self):
+                    events.append(("cdp_detach", None))
+
+            class _FakeBrowser:
+                def __init__(self, page):
+                    self.pages = [page]
+
+                async def close(self):
+                    events.append(("browser_close", None))
+
+            class _FakePlaywright:
+                async def stop(self):
+                    events.append(("pw_stop", None))
+
+            page = _FakePage()
+            cap.page = page
+            cap._cdp = _FakeCdp()
+            cap.browser = _FakeBrowser(page)
+            cap.playwright = _FakePlaywright()
+            cap._owns_browser = False
+            cap._init_script_keys.add("fake_pointer_lock")
+
+            self.assertTrue(cap.focus_game_surface())
+            self.assertIn(("focus_eval", True), events)
+
+            cap.run_in_loop(cap._close_async(), timeout=5.0)
+            self.assertIn(("cdp_send", "Emulation.clearDeviceMetricsOverride"), events)
+            self.assertIn(("cdp_detach", None), events)
+            self.assertIn(("goto", "about:blank"), events)
+            self.assertNotIn(("browser_close", None), events)
+            self.assertIn(("pw_stop", None), events)
+            self.assertEqual(len(cap._init_script_keys), 0)
+        finally:
+            cap.close()
+        self.assertTrue(cap.loop.is_closed())
+
+    def test_account_switch_closes_old_capture_and_login_required_cleans_up(self):
+        with tempfile.TemporaryDirectory() as td:
+            rt = HeadlessRuntime(configs_dir=Path(td) / "cfg", logs_dir=Path(td) / "logs")
+            created: list[Any] = []
+
+            class _DummyCap:
+                def __init__(self, cfg, exit_event):
+                    self.account_tag = sanitize_account_tag(cfg.get("account_tag", "default"))
+                    self.cdp_url = str(cfg.get("cdp_url") or "")
+                    self.is_conn = False
+                    self.closed = False
+                    self.frame_source = "none"
+                    self.last_http_error = None
+                    created.append(self)
+
+                def start_browser(self):
+                    self.is_conn = True
+
+                def connected(self):
+                    return self.is_conn and not self.closed
+
+                def close(self):
+                    self.closed = True
+                    self.is_conn = False
+
+                def get_current_url(self):
+                    return "https://mc.kurogames.com/cloud/#/"
+
+                def get_visible_text(self):
+                    return ""
+
+                def evaluate_all_frames(self, *a, **kw):
+                    return []
+
+                def get_auth_signals(self):
+                    return {"has_token": False, "has_sdk_token": False}
+
+                def has_live_webrtc_video(self):
+                    return False
+
+            with mock.patch("plugins.headless_cloud.runtime.HeadlessBrowserCaptureMethod", _DummyCap):
+                rt.ensure_browser_started(account_tag="acc1", persist_tag=False)
+                self.assertEqual(len(created), 1)
+                self.assertEqual(created[0].account_tag, "acc1")
+                # Same account reuses existing capture
+                rt.ensure_browser_started(account_tag="acc1", persist_tag=False)
+                self.assertEqual(len(created), 1)
+                # Switching account closes old capture and opens a new one
+                rt.ensure_browser_started(account_tag="acc2", persist_tag=False)
+                self.assertEqual(len(created), 2)
+                self.assertTrue(created[0].closed)
+                self.assertEqual(created[1].account_tag, "acc2")
+
+                # EXIT_LOGIN_REQUIRED with exit_browser_after=True MUST still clean up browser & OK
+                shutdown_ok_called = []
+                rt.shutdown_ok = lambda: shutdown_ok_called.append(True)  # type: ignore[method-assign]
+                rt.cloud.enter_game = mock.MagicMock(side_effect=CloudLoginRequiredError("need login"))
+                code = rt.run_tasks_blocking(["DailyTask"], account_tag="acc2", exit_browser_after=True, notify=False)
+                self.assertEqual(code, EXIT_LOGIN_REQUIRED)
+                self.assertTrue(created[1].closed)
+                self.assertIsNone(rt._browser_capture)
+                self.assertTrue(shutdown_ok_called)
+                self.assertFalse(rt.task_status["running"])
+                self.assertEqual(rt.task_status["last_exit_code"], EXIT_LOGIN_REQUIRED)
+
+    def test_stop_tasks_waits_for_teardown_and_resets_status_on_start(self):
+        with tempfile.TemporaryDirectory() as td:
+            rt = HeadlessRuntime(configs_dir=Path(td) / "cfg", logs_dir=Path(td) / "logs")
+            rt.task_status["last_exit_code"] = 1
+            rt.task_status["last_error"] = "stale error"
+            teardown_done = threading.Event()
+            entered = threading.Event()
+
+            rt.ensure_browser_started = mock.MagicMock(return_value={"state": "logged_in_lobby"})
+
+            def _blocking_enter(**kwargs):
+                entered.set()
+                stop_ev = kwargs.get("stop_event")
+                while stop_ev is not None and not stop_ev.is_set():
+                    time.sleep(0.02)
+                return {"ok": False, "message": "已取消进入游戏"}
+
+            orig_stop_browser = rt.stop_browser
+
+            def _slow_stop_browser():
+                time.sleep(0.15)
+                orig_stop_browser()
+                teardown_done.set()
+
+            rt.cloud.enter_game = _blocking_enter  # type: ignore[method-assign]
+            rt.stop_browser = _slow_stop_browser  # type: ignore[method-assign]
+
+            res = rt.run_tasks_async(["DailyTask"], exit_browser_after=True, notify=False, isolate_worker=False)
+            self.assertTrue(res["started"])
+            self.assertIsNone(rt.task_status["last_exit_code"])
+            self.assertEqual(rt.task_status["last_error"], "")
+            self.assertTrue(entered.wait(timeout=2.0))
+
+            st = rt.stop_tasks(join_timeout=3.0)
+            self.assertTrue(teardown_done.is_set())
+            self.assertFalse(st["running"])
+            self.assertEqual(st["last_result"], "stopped")
+
+    def test_server_x_access_token_query_guard_and_proxied_ui_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            rt = HeadlessRuntime(configs_dir=Path(td) / "cfg", logs_dir=Path(td) / "logs")
+            svc = HeadlessApiService(rt, access_token="sec-tok")
+            code_ok, _ = svc.handle_json("GET", "/api/backend/logs", x_access_token="sec-tok")
+            self.assertEqual(code_ok, 200)
+            code_bad, _ = svc.handle_json("GET", "/api/backend/logs", query={"limit": "abc"}, x_access_token="sec-tok")
+            self.assertEqual(code_bad, 400)
+
+        html = (Path(__file__).resolve().parents[1] / "plugins" / "headless_cloud" / "static" / "index.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("__CGM_PROXIED__", html)
+        self.assertIn("if (IS_CGM_PROXIED || !token) return url;", html)
+
+    def test_sse_logs_stream_emits_keepalive_when_idle(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = HeadlessRuntime(configs_dir=Path(td) / "cfg", logs_dir=Path(td) / "logs")
+            app = create_starlette_app(rt, access_token="sse-tok")
+            route = next(r for r in app.routes if getattr(r, "path", "") == "/api/backend/logs/stream")
+
+            class _FakeRequest:
+                headers = {"x-access-token": "sse-tok"}
+                query_params: dict[str, str] = {}
+
+                async def is_disconnected(self) -> bool:
+                    return False
+
+            # Advance monotonic clock by 16s on the second check so keepalive emits immediately
+            clock = iter([100.0, 116.0, 116.0, 116.0])
+
+            async def _read_first_chunk() -> str:
+                with mock.patch("plugins.headless_cloud.server.time.monotonic", side_effect=lambda: next(clock, 120.0)):
+                    resp = await route.endpoint(_FakeRequest())
+                    agen = resp.body_iterator
+                    try:
+                        return await agen.__anext__()
+                    finally:
+                        await agen.aclose()
+
+            chunk = asyncio.run(_read_first_chunk())
+            self.assertEqual(chunk, ": keepalive\n\n")
+
+    def test_ok_logger_path_redirect_log_buffer_reattach_and_maintenance_running_guard(self):
+        import logging
+        import sys
+        import types
+        from plugins.headless_cloud import hooks
+
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td) / "game_logs"
+            cfg_dir = Path(td) / "game_cfg"
+            rt = HeadlessRuntime(configs_dir=cfg_dir, logs_dir=logs_dir)
+
+            # 1. Verify ok.util.logger.get_relative_path hook redirects logs/ -> logs_dir
+            fake_ok = types.ModuleType("ok")
+            fake_util = types.ModuleType("ok.util")
+            fake_logger_mod = types.ModuleType("ok.util.logger")
+            fake_logger_mod.get_relative_path = lambda *parts: str(Path("/repo_dir").joinpath(*parts))  # type: ignore[attr-defined]
+
+            with mock.patch.dict(
+                sys.modules,
+                {"ok": fake_ok, "ok.util": fake_util, "ok.util.logger": fake_logger_mod},
+            ):
+                try:
+                    installed = hooks.install_hooks(logs_dir=logs_dir)
+                    self.assertTrue(installed.get("logger_logs_dir"))
+                    self.assertEqual(
+                        fake_logger_mod.get_relative_path("logs", "ok-script.log"),
+                        str((logs_dir / "ok-script.log").resolve()),
+                    )
+                    self.assertEqual(
+                        fake_logger_mod.get_relative_path("logs/ok-ww.log"),
+                        str((logs_dir / "ok-ww.log").resolve()),
+                    )
+                    self.assertEqual(
+                        fake_logger_mod.get_relative_path("assets", "foo.png"),
+                        "/repo_dir/assets/foo.png",
+                    )
+                finally:
+                    hooks.uninstall_hooks()
+
+            # 2. Verify _attach_log_buffer re-attaches after root handler clear & non-propagating ok logger
+            root_lg = logging.getLogger()
+            orig_root_handlers = list(root_lg.handlers)
+            ok_lg = logging.getLogger("ok")
+            orig_ok_prop = ok_lg.propagate
+            orig_ok_handlers = list(ok_lg.handlers)
+            try:
+                root_lg.handlers = []
+                ok_lg.propagate = False
+                ok_lg.handlers = []
+                rt._attach_log_buffer()
+                self.assertIn(rt.log_buffer, root_lg.handlers)
+                self.assertIn(rt.log_buffer, ok_lg.handlers)
+            finally:
+                root_lg.handlers = orig_root_handlers
+                ok_lg.propagate = orig_ok_prop
+                ok_lg.handlers = orig_ok_handlers
+
+            # 3. Verify handle_maintenance preserves running=True while _task_thread is still alive
+            release_ev = threading.Event()
+            worker_started = threading.Event()
+
+            def _dummy_worker():
+                worker_started.set()
+                release_ev.wait(timeout=3.0)
+
+            t = threading.Thread(target=_dummy_worker, daemon=True)
+            t.start()
+            self.assertTrue(worker_started.wait(timeout=2.0))
+            try:
+                rt._task_thread = t
+                rt.task_status["running"] = True
+                rt.handle_maintenance(ServerMaintenanceError("维护中", detail="test"))
+                self.assertTrue(rt.task_status["running"])
+                self.assertEqual(rt.task_status["last_result"], "maintenance")
+                self.assertEqual(rt.task_status["last_exit_code"], EXIT_MAINTENANCE)
+            finally:
+                release_ev.set()
+                t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

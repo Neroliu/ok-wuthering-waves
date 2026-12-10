@@ -194,6 +194,7 @@ class PluginSettingsStore:
     def __init__(self, path: str | Path = DEFAULT_SETTINGS_PATH, key_path: str | Path | None = None):
         self.path = Path(path)
         self.key_path = Path(key_path) if key_path else self.path.parent / ".headless_cloud.key"
+        self._persisted: dict[str, Any] = copy.deepcopy(DEFAULT_PLUGIN_SETTINGS)
         self._data: dict[str, Any] = copy.deepcopy(DEFAULT_PLUGIN_SETTINGS)
         self.load()
 
@@ -204,14 +205,16 @@ class PluginSettingsStore:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
             except Exception:
                 loaded = {}
-        merged = _deep_merge(DEFAULT_PLUGIN_SETTINGS, loaded if isinstance(loaded, dict) else {})
+        persisted = _deep_merge(DEFAULT_PLUGIN_SETTINGS, loaded if isinstance(loaded, dict) else {})
         # Decrypt stored secrets into runtime memory
-        llm_key = merged["llm_vision"].get("api_key", "")
-        merged["llm_vision"]["api_key"] = decrypt_secret(llm_key, self.key_path)
-        tg_tok = merged["notify"].get("telegram_bot_token", "")
-        merged["notify"]["telegram_bot_token"] = decrypt_secret(tg_tok, self.key_path)
-        self._apply_env_overrides(merged)
-        self._data = merged
+        llm_key = persisted["llm_vision"].get("api_key", "")
+        persisted["llm_vision"]["api_key"] = decrypt_secret(llm_key, self.key_path)
+        tg_tok = persisted["notify"].get("telegram_bot_token", "")
+        persisted["notify"]["telegram_bot_token"] = decrypt_secret(tg_tok, self.key_path)
+        self._persisted = persisted
+        effective = copy.deepcopy(persisted)
+        self._apply_env_overrides(effective)
+        self._data = effective
         return self._data
 
     @staticmethod
@@ -225,8 +228,10 @@ class PluginSettingsStore:
             data["cloud"]["mute_audio"] = _parse_bool(env["OKWW_MUTE_AUDIO"])
         if env.get("OKWW_BROWSER_PATH"):
             data["cloud"]["executable_path"] = env["OKWW_BROWSER_PATH"].strip()
-        if env.get("OKWW_CDP_URL") or env.get("CGM_BROWSER_CDP_URL"):
-            data["cloud"]["cdp_url"] = (env.get("OKWW_CDP_URL") or env.get("CGM_BROWSER_CDP_URL") or "").strip()
+        if "OKWW_CDP_URL" in env:
+            data["cloud"]["cdp_url"] = (env.get("OKWW_CDP_URL") or "").strip()
+        elif "CGM_BROWSER_CDP_URL" in env:
+            data["cloud"]["cdp_url"] = (env.get("CGM_BROWSER_CDP_URL") or "").strip()
         if env.get("OKWW_PROFILE_ROOT"):
             data["cloud"]["profile_root"] = env["OKWW_PROFILE_ROOT"].strip()
         if env.get("OKWW_ACCOUNT_TAG"):
@@ -280,7 +285,7 @@ class PluginSettingsStore:
         return public
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
-        """Merge partial updates and persist with secrets encrypted."""
+        """Merge partial updates and persist with secrets encrypted (env overrides remain memory-only)."""
         cleaned = copy.deepcopy(patch)
         # Do not overwrite existing secrets when UI echoes masked placeholder back
         if isinstance(cleaned.get("llm_vision"), dict):
@@ -294,12 +299,32 @@ class PluginSettingsStore:
                 cleaned["notify"].pop("telegram_bot_token", None)
             cleaned["notify"].pop("telegram_bot_token_set", None)
 
-        self._data = _deep_merge(self._data, cleaned)
+        # Prevent env-overridden orchestration fields from being persisted if echoed back in a patch
+        env = os.environ
+        if isinstance(cleaned.get("cloud"), dict):
+            if "OKWW_CDP_URL" in env or "CGM_BROWSER_CDP_URL" in env:
+                cleaned["cloud"].pop("cdp_url", None)
+            if env.get("OKWW_ISOLATE_TASK_WORKER") is not None:
+                cleaned["cloud"].pop("isolate_task_worker", None)
+            if env.get("OKWW_PROFILE_ROOT"):
+                cleaned["cloud"].pop("profile_root", None)
+            if env.get("OKWW_BROWSER_PATH"):
+                cleaned["cloud"].pop("executable_path", None)
+        if isinstance(cleaned.get("server"), dict):
+            if env.get("OKWW_HOST"):
+                cleaned["server"].pop("host", None)
+            if env.get("OKWW_PORT"):
+                cleaned["server"].pop("port", None)
+
+        self._persisted = _deep_merge(self._persisted, cleaned)
+        effective = copy.deepcopy(self._persisted)
+        self._apply_env_overrides(effective)
+        self._data = effective
         self.save()
         return self.get_public()
 
     def save(self) -> None:
-        to_write = copy.deepcopy(self._data)
+        to_write = copy.deepcopy(self._persisted)
         to_write["llm_vision"]["api_key"] = encrypt_secret(
             to_write["llm_vision"].get("api_key", ""), self.key_path
         )
@@ -313,6 +338,9 @@ class PluginSettingsStore:
 def build_headless_ok_config(
     base_config: dict[str, Any],
     plugin_settings: dict[str, Any],
+    *,
+    configs_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Create a headless runtime copy of upstream config.py without mutating the original."""
     cfg = copy.deepcopy(base_config)
@@ -326,6 +354,17 @@ def build_headless_ok_config(
     # never native PC Windows capture or Child Session.
     cfg.pop("windows", None)
     cfg.pop("child_session", None)
+
+    # Redirect OK-WW runtime config/log/screenshot paths away from repo_dir when managed
+    if configs_dir is not None:
+        cfg["config_folder"] = str(Path(configs_dir).resolve())
+    if logs_dir is not None:
+        resolved_logs = Path(logs_dir).resolve()
+        cfg["log_file"] = str(resolved_logs / "ok-ww.log")
+        cfg["error_log_file"] = str(resolved_logs / "ok-ww_error.log")
+        cfg["launcher_log_file"] = str(resolved_logs / "launcher.log")
+        cfg["launcher_error_log_file"] = str(resolved_logs / "launcher_error.log")
+        cfg["screenshots_folder"] = str(resolved_logs / "screenshots")
 
     if sys.platform != "win32":
         ocr_cfg = cfg.get("ocr")
@@ -350,8 +389,7 @@ def build_headless_ok_config(
     browser_cfg["fake_pointer_lock"] = bool(cloud.get("fake_pointer_lock", True))
     browser_cfg["account_tag"] = cloud.get("account_tag") or "default"
     browser_cfg["profile_root"] = cloud.get("profile_root") or "cache/playwright_headless"
-    if cloud.get("cdp_url"):
-        browser_cfg["cdp_url"] = cloud["cdp_url"]
+    browser_cfg["cdp_url"] = str(cloud.get("cdp_url") or "").strip()
     browser_cfg["navigation_timeout"] = int(cloud.get("navigation_timeout", 60))
     if cloud.get("executable_path"):
         browser_cfg["executable_path"] = cloud["executable_path"]

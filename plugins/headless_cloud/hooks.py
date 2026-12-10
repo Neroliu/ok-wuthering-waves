@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import sys
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from plugins.headless_cloud import ServerMaintenanceError
@@ -51,6 +52,7 @@ def install_hooks(
     llm_vision_getter: Callable[[], Any] | None = None,
     on_browser_created: Callable[[HeadlessBrowserCaptureMethod], None] | None = None,
     browser_exit_event: Any = None,
+    logs_dir: str | Path | None = None,
 ) -> dict[str, bool]:
     """Install all zero-invasion runtime hooks into ok-script and ok-wuthering-waves."""
     global _ACTIVE
@@ -92,6 +94,34 @@ def install_hooks(
         except Exception as e:
             logger.debug("Skipping ok.core.screenshot font guard: %s", e)
             installed["screenshot_font_guard"] = False
+
+    # 1b. Redirect ok.util.logger.get_relative_path('logs' / 'logs/*') into configured logs_dir
+    if logs_dir is not None:
+        try:
+            import ok.util.logger as ok_logger_mod
+
+            orig_get_rel = getattr(ok_logger_mod, "get_relative_path", None)
+            if callable(orig_get_rel):
+                resolved_logs_dir = Path(logs_dir).resolve()
+
+                def _redirected_logger_path(*parts: Any) -> str:
+                    joined = "/".join(
+                        str(p).replace("\\", "/").strip("/") for p in parts if p is not None and str(p)
+                    )
+                    if joined == "logs":
+                        resolved_logs_dir.mkdir(parents=True, exist_ok=True)
+                        return str(resolved_logs_dir)
+                    if joined.startswith("logs/"):
+                        target = resolved_logs_dir / joined[len("logs/"):]
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        return str(target)
+                    return orig_get_rel(*parts)
+
+                _patch(ok_logger_mod, "get_relative_path", _redirected_logger_path)
+                installed["logger_logs_dir"] = True
+        except Exception as e:
+            logger.debug("Skipping ok.util.logger path hook: %s", e)
+            installed["logger_logs_dir"] = False
 
     # 2. DeviceManager headless browser registration & instantiation
     try:

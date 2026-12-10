@@ -11,6 +11,7 @@ import ctypes
 import logging
 import os
 import sys
+import tempfile
 import types
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,24 @@ logger = logging.getLogger("headless_cloud.win32_compat")
 
 _INSTALLED = False
 _LOCK_FD: int | None = None
+_COMPAT_ROOT: Path | None = None
+
+
+def configure_compat_root(base_dir: str | Path | None) -> Path:
+    """Configure writable runtime directory for POSIX mutex & win_compat (avoiding repo_dir writes)."""
+    global _COMPAT_ROOT
+    if base_dir is not None and str(base_dir).strip():
+        _COMPAT_ROOT = Path(base_dir).expanduser().resolve()
+    return _get_compat_root()
+
+
+def _get_compat_root() -> Path:
+    if _COMPAT_ROOT is not None:
+        return _COMPAT_ROOT
+    env_dir = (os.environ.get("OKWW_CACHE_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path(tempfile.gettempdir()) / "okww_headless").resolve()
 
 
 class _NoOpCallable:
@@ -160,7 +179,7 @@ def posix_check_mutex(gui: bool = False, lock_path: str | Path | None = None) ->
     except ImportError:
         return True
 
-    target = Path(lock_path) if lock_path else Path("cache") / "okww_headless.lock"
+    target = Path(lock_path) if lock_path else _get_compat_root() / "okww_headless.lock"
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(target), os.O_CREAT | os.O_RDWR, 0o644)
     try:
@@ -219,7 +238,7 @@ def _ensure_win_env_vars() -> None:
     Prevents ``KeyError: 'WINDIR'`` and ``os.path.exists(None)`` crashes in
     ``ok.core.screenshot.Screenshot`` and other Windows-oriented helpers.
     """
-    compat_root = (Path("cache") / "win_compat").resolve()
+    compat_root = (_get_compat_root() / "win_compat").resolve()
     win_dir = Path(os.environ.get("WINDIR") or (compat_root / "Windows"))
     fonts_dir = win_dir / "Fonts"
     try:
@@ -249,12 +268,14 @@ def _ensure_win_env_vars() -> None:
     os.environ.setdefault("TMP", "/tmp")
 
 
-def install_win32_compat(force: bool = False) -> bool:
+def install_win32_compat(force: bool = False, compat_dir: str | Path | None = None) -> bool:
     """Install lightweight Win32 compatibility stubs on non-Windows platforms.
 
     Returns True if stubs were installed, False if skipped (e.g. running on Windows).
     """
     global _INSTALLED
+    if compat_dir is not None:
+        configure_compat_root(compat_dir)
     if _INSTALLED:
         return True
     if sys.platform == "win32" and not force:

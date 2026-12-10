@@ -35,7 +35,7 @@ from plugins.headless_cloud import (
     ServerMaintenanceError,
 )
 from plugins.headless_cloud.config_overlay import PluginSettingsStore, build_headless_ok_config
-from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod, sanitize_account_tag
 from plugins.headless_cloud.hooks import install_hooks, uninstall_hooks
 from plugins.headless_cloud.kuro_cloud import KuroCloudManager
 from plugins.headless_cloud.llm_vision import LlmVision
@@ -113,16 +113,22 @@ class HeadlessRuntime:
 
     def __init__(
         self,
-        settings_path: str | Path = "configs/headless_cloud.json",
+        settings_path: str | Path | None = None,
         configs_dir: str | Path = "configs",
         logs_dir: str | Path = "logs",
     ):
         self.configs_dir = Path(configs_dir)
         self.logs_dir = Path(logs_dir)
         self.repo_root = Path(__file__).resolve().parents[2]
-        self.settings_store = PluginSettingsStore(path=settings_path)
+        effective_settings_path = (
+            Path(settings_path) if settings_path is not None else self.configs_dir / "headless_cloud.json"
+        )
+        self.settings_store = PluginSettingsStore(path=effective_settings_path)
         self.notifier = CloudNotifier(self.settings_store.get().get("notify"))
-        self.llm_vision = LlmVision.from_dict(self.settings_store.get().get("llm_vision") or {})
+        self.llm_vision = LlmVision.from_dict(
+            self.settings_store.get().get("llm_vision") or {},
+            debug_dir=self.logs_dir / "llm_vision",
+        )
         self.catalog = TaskCatalog(repo_root=self.repo_root, configs_dir=self.configs_dir)
 
         self.exit_event = threading.Event()
@@ -143,6 +149,7 @@ class HeadlessRuntime:
             llm_vision_getter=lambda: self.llm_vision,
             logs_dir=self.logs_dir,
             sessions_dir=self.configs_dir / "cloud_sessions",
+            key_path=self.settings_store.key_path,
         )
 
         self.task_status: dict[str, Any] = {
@@ -160,15 +167,23 @@ class HeadlessRuntime:
 
         self.log_buffer = LogRingBufferHandler(maxlen=600)
         self.log_buffer.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        self._attach_log_buffer()
+
+    def _attach_log_buffer(self) -> None:
+        """Ensure LogRingBufferHandler is attached to root and non-propagating ok loggers."""
         root_logger = logging.getLogger()
         if self.log_buffer not in root_logger.handlers:
             root_logger.addHandler(self.log_buffer)
+        for name in ("ok", "ok-script"):
+            ok_logger = logging.getLogger(name)
+            if not ok_logger.propagate and self.log_buffer not in ok_logger.handlers:
+                ok_logger.addHandler(self.log_buffer)
 
     # ── Bootstrap & settings ──
 
     def bootstrap(self) -> dict[str, bool]:
         """Install Linux Win32 shims (if needed) and zero-invasion runtime hooks."""
-        install_win32_compat()
+        install_win32_compat(compat_dir=self.logs_dir / ".compat")
         if not self._hooks_installed:
             result = install_hooks(
                 maintenance_checker=self.cloud.check_ingame_ocr_maintenance,
@@ -179,6 +194,7 @@ class HeadlessRuntime:
                 llm_vision_getter=lambda: self.llm_vision,
                 on_browser_created=self._bind_browser_capture,
                 browser_exit_event=self.exit_event,
+                logs_dir=self.logs_dir,
             )
             self._hooks_installed = True
             return result
@@ -194,7 +210,10 @@ class HeadlessRuntime:
         public = self.settings_store.update(patch)
         full = self.settings_store.get()
         self.notifier.update_config(full.get("notify") or {})
-        self.llm_vision = LlmVision.from_dict(full.get("llm_vision") or {})
+        self.llm_vision = LlmVision.from_dict(
+            full.get("llm_vision") or {},
+            debug_dir=self.logs_dir / "llm_vision",
+        )
         logger.info("Updated headless cloud plugin settings.")
         return public
 
@@ -217,20 +236,36 @@ class HeadlessRuntime:
         if account_tag and persist_tag:
             self.update_settings({"cloud": {"account_tag": account_tag}})
 
-        if self._browser_capture is not None and self._browser_capture.connected():
-            return self.cloud.inspect_state()
+        settings = self.settings_store.get()
+        cloud_cfg = settings.get("cloud") or {}
+        effective_tag = sanitize_account_tag(account_tag or cloud_cfg.get("account_tag") or "default")
+        effective_cdp_url = str(cloud_cfg.get("cdp_url") or "").strip()
+
+        if self._browser_capture is not None:
+            same_tag = getattr(self._browser_capture, "account_tag", None) == effective_tag
+            same_cdp = str(getattr(self._browser_capture, "cdp_url", "") or "").strip() == effective_cdp_url
+            if self._browser_capture.connected() and same_tag and same_cdp:
+                return self.cloud.inspect_state()
+            logger.info(
+                "Closing previous browser capture before reconnect (connected=%s, tag=%s->%s, cdp_changed=%s)",
+                self._browser_capture.connected(),
+                getattr(self._browser_capture, "account_tag", None),
+                effective_tag,
+                not same_cdp,
+            )
+            self.stop_browser()
 
         if self._ok_instance is not None:
             dm = self._ok_instance.device_manager
+            if isinstance(getattr(dm, "browser_config", None), dict):
+                dm.browser_config["account_tag"] = effective_tag
+                dm.browser_config["cdp_url"] = effective_cdp_url
             dm.update_browser_device()
             dm.config["preferred"] = "browser"
             dm.do_start(notify=False)
             if isinstance(dm.capture_method, HeadlessBrowserCaptureMethod):
                 self._browser_capture = dm.capture_method
         else:
-            settings = self.settings_store.get()
-            cloud_cfg = settings.get("cloud") or {}
-            effective_tag = account_tag or cloud_cfg.get("account_tag") or "default"
             browser_cfg = {
                 "url": cloud_cfg.get("url") or "https://mc.kurogames.com/cloud/#/",
                 "resolution": tuple(cloud_cfg.get("resolution") or (1920, 1080)),
@@ -240,6 +275,7 @@ class HeadlessRuntime:
                 "fake_pointer_lock": bool(cloud_cfg.get("fake_pointer_lock", True)),
                 "account_tag": effective_tag,
                 "profile_root": cloud_cfg.get("profile_root") or "cache/playwright_headless",
+                "cdp_url": effective_cdp_url,
                 "executable_path": cloud_cfg.get("executable_path") or "",
                 "channels": list(cloud_cfg.get("channels") or ["msedge", "chrome", "chromium"]),
                 "args": list(cloud_cfg.get("extra_args") or []),
@@ -328,8 +364,14 @@ class HeadlessRuntime:
         from config import config as upstream_config
         from ok import OK
 
-        headless_cfg = build_headless_ok_config(upstream_config, self.settings_store.get())
+        headless_cfg = build_headless_ok_config(
+            upstream_config,
+            self.settings_store.get(),
+            configs_dir=self.configs_dir,
+            logs_dir=self.logs_dir,
+        )
         ok_inst = OK(headless_cfg)
+        self._attach_log_buffer()
         dm = ok_inst.device_manager
         dm.update_browser_device()
         dm.config["preferred"] = "browser"
@@ -364,14 +406,18 @@ class HeadlessRuntime:
             account_tag=account_tag,
             screenshot_path=screenshot_path,
         )
-        self.task_status.update({
-            "running": False,
-            "current_task": None,
+        status_update: dict[str, Any] = {
             "last_result": "maintenance",
             "last_exit_code": EXIT_MAINTENANCE,
             "last_error": err.detail or str(err),
             "finished_at": datetime.now().isoformat(timespec="seconds"),
-        })
+        }
+        thread = self._task_thread
+        if thread is None or not thread.is_alive():
+            status_update["running"] = False
+            status_update["current_task"] = None
+            status_update["current_task_name"] = None
+        self.task_status.update(status_update)
         return {"maintenance": self.cloud.maintenance_info, "notification": notify_res}
 
     def _stop_ok_executor(self) -> None:
@@ -519,6 +565,7 @@ class HeadlessRuntime:
                 "queue": class_names,
                 "queue_names": zh_names,
                 "last_result": None,
+                "last_exit_code": None,
                 "last_error": "",
                 "started_at": datetime.now().isoformat(timespec="seconds"),
                 "finished_at": None,
@@ -694,6 +741,7 @@ class HeadlessRuntime:
             "queue": [p[0] for p in pairs],
             "queue_names": [p[1] for p in pairs],
             "last_result": None,
+            "last_exit_code": None,
             "last_error": "",
             "started_at": datetime.now().isoformat(timespec="seconds"),
             "finished_at": None,
@@ -749,6 +797,14 @@ class HeadlessRuntime:
             enter_res = self.cloud.enter_game(stop_event=self._task_stop_event, account_tag=tag)
             self._write_worker_status(status_path)
             if not enter_res.get("ok"):
+                if self._task_stop_event.is_set() or self.exit_event.is_set():
+                    self.task_status.update({
+                        "last_result": "stopped",
+                        "last_exit_code": EXIT_OK,
+                        "last_error": "",
+                        "finished_at": datetime.now().isoformat(timespec="seconds"),
+                    })
+                    return EXIT_OK
                 raise RuntimeError(enter_res.get("message") or "未能进入云游戏")
 
             ok_inst = self.ensure_ok_initialized()
@@ -770,10 +826,16 @@ class HeadlessRuntime:
             if self.cloud.state == "maintenance":
                 return EXIT_MAINTENANCE
 
+            if self._task_stop_event.is_set() or self.exit_event.is_set():
+                self.task_status.update({
+                    "last_result": "stopped",
+                    "last_exit_code": EXIT_OK,
+                    "last_error": "",
+                    "finished_at": datetime.now().isoformat(timespec="seconds"),
+                })
+                return EXIT_OK
+
             self.task_status.update({
-                "running": False,
-                "current_task": None,
-                "current_task_name": None,
                 "last_result": "success",
                 "last_exit_code": EXIT_OK,
                 "finished_at": datetime.now().isoformat(timespec="seconds"),
@@ -792,9 +854,6 @@ class HeadlessRuntime:
             exit_code = EXIT_LOGIN_REQUIRED
             logger.warning("Cloud login required: %s", err)
             self.task_status.update({
-                "running": False,
-                "current_task": None,
-                "current_task_name": None,
                 "last_result": "login_required",
                 "last_exit_code": EXIT_LOGIN_REQUIRED,
                 "last_error": str(err),
@@ -811,9 +870,6 @@ class HeadlessRuntime:
             exit_code = EXIT_ERROR
             logger.exception("Task execution failed: %s", err)
             self.task_status.update({
-                "running": False,
-                "current_task": None,
-                "current_task_name": None,
                 "last_result": "error",
                 "last_exit_code": EXIT_ERROR,
                 "last_error": str(err),
@@ -830,9 +886,15 @@ class HeadlessRuntime:
             preview_stop.set()
             if preview_thread is not None and preview_thread.is_alive():
                 preview_thread.join(timeout=2.0)
-            if exit_browser_after and exit_code != EXIT_LOGIN_REQUIRED:
+            if exit_browser_after:
                 self.stop_browser()
                 self.shutdown_ok()
+            self.task_status.update({
+                "running": False,
+                "current_task": None,
+                "current_task_name": None,
+                "finished_at": self.task_status.get("finished_at") or datetime.now().isoformat(timespec="seconds"),
+            })
             self._write_worker_status(status_path, exit_code=exit_code)
         return exit_code
 
@@ -858,7 +920,7 @@ class HeadlessRuntime:
                 break
             time.sleep(0.5)
 
-    def stop_tasks(self) -> dict[str, Any]:
+    def stop_tasks(self, *, join_timeout: float = 8.0) -> dict[str, Any]:
         self._task_stop_event.set()
         proc = self._worker_proc
         if proc is not None and proc.poll() is None:
@@ -873,9 +935,13 @@ class HeadlessRuntime:
                 except Exception:
                     pass
         self._stop_ok_executor()
-        self.task_status["running"] = False
-        self.task_status["current_task"] = None
-        self.task_status["current_task_name"] = None
+        thread = self._task_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=max(0.0, float(join_timeout)))
+        if thread is None or not thread.is_alive():
+            self.task_status["running"] = False
+            self.task_status["current_task"] = None
+            self.task_status["current_task_name"] = None
         return dict(self.task_status)
 
     # ── Native OK-WW task config files (configs/*.json) ──

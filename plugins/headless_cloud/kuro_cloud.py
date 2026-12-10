@@ -1008,12 +1008,14 @@ class KuroCloudManager:
         llm_vision_getter: Callable[[], Any] | None = None,
         logs_dir: str | Path = "logs",
         sessions_dir: str | Path = "configs/cloud_sessions",
+        key_path: str | Path | None = None,
     ):
         self._capture_getter = capture_getter
         self._settings_getter = settings_getter
         self._llm_vision_getter = llm_vision_getter
         self.logs_dir = Path(logs_dir)
         self.sessions_dir = Path(sessions_dir)
+        self.key_path = Path(key_path) if key_path is not None else self.sessions_dir.parent / ".headless_cloud.key"
 
         self._lock = threading.Lock()
         self.state: str = "stopped"
@@ -2438,7 +2440,7 @@ class KuroCloudManager:
         try:
             self.sessions_dir.mkdir(parents=True, exist_ok=True)
             out = self.sessions_dir / f"{sanitize_account_tag(account_tag)}.enc"
-            encrypted = encrypt_secret(json.dumps(state, ensure_ascii=False))
+            encrypted = encrypt_secret(json.dumps(state, ensure_ascii=False), key_path=self.key_path)
             out.write_text(encrypted, encoding="utf-8")
             logger.info("Saved encrypted cloud session backup: %s", out)
             return str(out)

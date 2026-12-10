@@ -69,7 +69,12 @@ def main(argv: list[str] | None = None) -> int:
     # Install non-Windows Win32 compat stubs BEFORE importing ok or src.*
     from plugins.headless_cloud.win32_compat import install_win32_compat
 
-    install_win32_compat()
+    compat_base: Path | None = None
+    if args.logs_dir:
+        compat_base = Path(args.logs_dir) / ".compat"
+    elif args.configs_dir:
+        compat_base = Path(args.configs_dir) / ".compat"
+    install_win32_compat(compat_dir=compat_base)
 
     from plugins.headless_cloud import EXIT_OK
     from plugins.headless_cloud.runtime import HeadlessRuntime
@@ -98,8 +103,9 @@ def main(argv: list[str] | None = None) -> int:
             runtime.update_settings(patch)
 
     def _handle_sig(_signum, _frame):
-        runtime.shutdown()
-        sys.exit(0)
+        runtime.exit_event.set()
+        runtime._task_stop_event.set()
+        raise SystemExit(0)
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:

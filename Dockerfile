@@ -49,7 +49,7 @@ WORKDIR /app
 # Install cross-platform dependencies + ok-script without Windows-only packages
 COPY plugins/headless_cloud/requirements.txt /tmp/requirements-headless.txt
 RUN pip install --no-cache-dir -r /tmp/requirements-headless.txt \
-    && pip install --no-cache-dir --no-deps ok-script==3.0.15b2 \
+    && pip install --no-cache-dir --no-deps ok-script==3.0.23 \
     && rm -f /tmp/requirements-headless.txt
 
 # Copy repository source, assets, templates, models, and headless plugin
