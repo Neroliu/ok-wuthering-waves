@@ -5016,11 +5016,48 @@ class TestCloudQuotaAndWeeklyGardenDisable(unittest.TestCase):
             self.assertEqual(st2["last_result"], "no_playtime")
             self.assertTrue(st2["cloud_quota"]["exhausted"])
 
-    def test_okww_weekly_garden_disabled_in_schema_and_persisted_config(self):
+    def test_okww_weekly_garden_enabled_and_consistent_across_schema_reset_disk_and_live(self):
         import types
         from plugins.headless_cloud.task_catalog import (
             DAILY_TASK_ADDITIONAL_TASKS_KEY,
+            DISABLED_DAILY_ADDITIONAL_OPTIONS,
         )
+
+        self.assertEqual(DISABLED_DAILY_ADDITIONAL_OPTIONS, frozenset())
+
+        # 0. Clean fresh configs_dir (no DailyTask.json): schema default, reset, and disk bootstrap stay 100% consistent
+        with tempfile.TemporaryDirectory() as td_fresh:
+            fresh_configs = Path(td_fresh) / "configs"
+            fresh_configs.mkdir(parents=True, exist_ok=True)
+            rt_fresh = HeadlessRuntime(
+                settings_path=Path(td_fresh) / "headless_cloud.json",
+                configs_dir=fresh_configs,
+                logs_dir=Path(td_fresh) / "logs",
+            )
+            api_fresh = HeadlessApiService(rt_fresh, access_token="")
+
+            # Bootstrapping sanitize_daily_task_config(create_if_missing=True) must NOT write a conflicting []
+            self.assertFalse(rt_fresh.sanitize_daily_task_config(create_if_missing=True))
+            self.assertFalse((fresh_configs / "DailyTask.json").exists())
+
+            st_code, cfg_res = api_fresh.handle_json("GET", "/api/tasks/DailyTask/config")
+            self.assertEqual(st_code, 200)
+            fields_by_key = {f["key"]: f for f in cfg_res["data"]["fields"]}
+            add_field = fields_by_key[DAILY_TASK_ADDITIONAL_TASKS_KEY]
+            opt_values = [o["value"] for o in (add_field["options"] or [])]
+            self.assertIn("Check Weekly Garden", opt_values)
+            self.assertEqual(add_field["default"], ["Check Weekly Garden"])
+            self.assertEqual(add_field["value"], ["Check Weekly Garden"])
+
+            # Reset writes the exact same default to disk
+            st_reset, reset_res = api_fresh.handle_json("POST", "/api/tasks/DailyTask/config/reset")
+            self.assertEqual(st_reset, 200)
+            self.assertEqual(
+                reset_res["data"]["config"][DAILY_TASK_ADDITIONAL_TASKS_KEY],
+                ["Check Weekly Garden"],
+            )
+            disk_reset = json.loads((fresh_configs / "DailyTask.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_reset[DAILY_TASK_ADDITIONAL_TASKS_KEY], ["Check Weekly Garden"])
 
         with tempfile.TemporaryDirectory() as td:
             configs_dir = Path(td) / "configs"
@@ -5048,37 +5085,56 @@ class TestCloudQuotaAndWeeklyGardenDisable(unittest.TestCase):
             )
             api = HeadlessApiService(rt, access_token="")
 
-            # 1. Schema options & default value exclude 'Check Weekly Garden'
+            # 1. Schema options, default, and persisted value include 'Check Weekly Garden'
             st_code, cfg_res = api.handle_json("GET", "/api/tasks/DailyTask/config")
             self.assertEqual(st_code, 200)
             d = cfg_res["data"]
             fields_by_key = {f["key"]: f for f in d["fields"]}
             add_field = fields_by_key[DAILY_TASK_ADDITIONAL_TASKS_KEY]
             opt_values = [o["value"] for o in (add_field["options"] or [])]
-            self.assertNotIn("Check Weekly Garden", opt_values)
-            self.assertNotIn("Check Weekly Garden", add_field["default"])
-            self.assertNotIn("Check Weekly Garden", add_field["value"])
-            self.assertEqual(add_field["value"], ["Auto Farm all Nightmare Nest"])
+            self.assertIn("Check Weekly Garden", opt_values)
+            self.assertIn("Check Weekly Garden", add_field["default"])
+            self.assertEqual(
+                add_field["value"],
+                ["Check Weekly Garden", "Auto Farm all Nightmare Nest"],
+            )
 
-            # 2. sanitize_daily_task_config strips it from persisted DailyTask.json on disk
+            # 2. sanitize_daily_task_config does NOT strip it from persisted DailyTask.json on disk
             changed = rt.sanitize_daily_task_config()
-            self.assertTrue(changed)
+            self.assertFalse(changed)
             disk_after = json.loads(daily_path.read_text(encoding="utf-8"))
-            self.assertEqual(disk_after[DAILY_TASK_ADDITIONAL_TASKS_KEY], ["Auto Farm all Nightmare Nest"])
+            self.assertEqual(
+                disk_after[DAILY_TASK_ADDITIONAL_TASKS_KEY],
+                ["Check Weekly Garden", "Auto Farm all Nightmare Nest"],
+            )
 
-            # 3. Attempting to PUT 'Check Weekly Garden' (EN or ZH) via task or raw config API strips it
+            # 3. PUT 'Check Weekly Garden' (EN or ZH) via task or raw config API preserves it
             st_put, put_res = api.handle_json(
                 "PUT",
                 "/api/tasks/DailyTask/config",
-                body={DAILY_TASK_ADDITIONAL_TASKS_KEY: ["Check Weekly Garden", "检查每周乐园", "Merge Echo If discarded > 1000"]},
+                body={DAILY_TASK_ADDITIONAL_TASKS_KEY: ["Check Weekly Garden", "Merge Echo If discarded > 1000"]},
             )
             self.assertEqual(st_put, 200)
             self.assertEqual(
                 put_res["data"]["config"][DAILY_TASK_ADDITIONAL_TASKS_KEY],
-                ["Merge Echo If discarded > 1000"],
+                ["Check Weekly Garden", "Merge Echo If discarded > 1000"],
             )
             disk_put = json.loads(daily_path.read_text(encoding="utf-8"))
-            self.assertEqual(disk_put[DAILY_TASK_ADDITIONAL_TASKS_KEY], ["Merge Echo If discarded > 1000"])
+            self.assertEqual(
+                disk_put[DAILY_TASK_ADDITIONAL_TASKS_KEY],
+                ["Check Weekly Garden", "Merge Echo If discarded > 1000"],
+            )
+
+            st_zh, zh_res = api.handle_json(
+                "PUT",
+                "/api/tasks/DailyTask/config",
+                body={DAILY_TASK_ADDITIONAL_TASKS_KEY: ["检查每周乐园"]},
+            )
+            self.assertEqual(st_zh, 200)
+            self.assertEqual(
+                zh_res["data"]["config"][DAILY_TASK_ADDITIONAL_TASKS_KEY],
+                ["Check Weekly Garden"],
+            )
 
             st_raw, raw_res = api.handle_json(
                 "PUT",
@@ -5086,9 +5142,9 @@ class TestCloudQuotaAndWeeklyGardenDisable(unittest.TestCase):
                 body={DAILY_TASK_ADDITIONAL_TASKS_KEY: ["Check Weekly Garden"]},
             )
             self.assertEqual(st_raw, 200)
-            self.assertEqual(raw_res["data"][DAILY_TASK_ADDITIONAL_TASKS_KEY], [])
+            self.assertEqual(raw_res["data"][DAILY_TASK_ADDITIONAL_TASKS_KEY], ["Check Weekly Garden"])
 
-            # 4. Executing DailyTask strips Check Weekly Garden from live task_obj.config before running
+            # 4. Executing DailyTask preserves Check Weekly Garden in live task_obj.config and default_config
             class _FakeDailyTask:
                 def __init__(self):
                     self.default_config = {DAILY_TASK_ADDITIONAL_TASKS_KEY: ["Check Weekly Garden"]}
@@ -5114,8 +5170,550 @@ class TestCloudQuotaAndWeeklyGardenDisable(unittest.TestCase):
                 ),
             )
             rt._execute_single_ok_task(fake_ok, "DailyTask")
-            self.assertEqual(live_daily.ran_with, ["Auto Farm all Nightmare Nest"])
-            self.assertNotIn("Check Weekly Garden", live_daily.default_config[DAILY_TASK_ADDITIONAL_TASKS_KEY])
+            self.assertEqual(live_daily.ran_with, ["Check Weekly Garden", "Auto Farm all Nightmare Nest"])
+            self.assertIn("Check Weekly Garden", live_daily.default_config[DAILY_TASK_ADDITIONAL_TASKS_KEY])
+
+
+class TestGardenTaskEnhance(unittest.TestCase):
+    """Comprehensive tests for plugins.headless_cloud.garden_enhance."""
+
+    def _make_stub_garden_modules(self):
+        import types
+
+        class _StubWWOneTimeTask:
+            def run(self):
+                self.ww_ran = True
+
+        class _StubGardenTask(_StubWWOneTimeTask):
+            def __init__(self):
+                self.garden_priority_features = ["garden_get_skip", "garden_not_interested_confirm"]
+                self.frame = None
+                self.clicks: list[tuple[Any, ...]] = []
+                self.sleeps: list[float] = []
+                self.keys: list[tuple[str, float]] = []
+                self.logs: list[str] = []
+                self.errors: list[str] = []
+                self.infos: list[tuple[str, Any]] = []
+                self.ensure_main_calls = 0
+                self.logged_in = True
+                self._completed = False
+                self._best_features: list[Any] = []
+                self._find_one_map: dict[str, Any] = {}
+                self._find_feature_map: dict[str, list[Any]] = {}
+                self._ocr_results: list[Any] = []
+                self._done_checks: list[bool] = []
+                self._is_browser = False
+
+            def is_browser(self):
+                return self._is_browser
+
+            def tr(self, s):
+                return s
+
+            def log_info(self, msg, notify=False):
+                self.logs.append(str(msg))
+
+            def log_error(self, msg, *args):
+                self.errors.append(str(msg))
+
+            def info_set(self, k, v):
+                self.infos.append((k, v))
+
+            def ensure_main(self):
+                self.ensure_main_calls += 1
+
+            def openF2Book(self, name):
+                self.clicks.append(("openF2Book", name))
+
+            def sleep(self, sec):
+                self.sleeps.append(float(sec))
+
+            def click(self, *args, after_sleep=0.0):
+                self.clicks.append(("click", args, after_sleep))
+
+            def send_key(self, key, after_sleep=0.0):
+                self.keys.append((key, after_sleep))
+
+            def back(self, after_sleep=0.0):
+                self.clicks.append(("back", after_sleep))
+
+            def open_garden_weekly_page(self):
+                self.clicks.append(("orig_open_weekly",))
+
+            def _choose_first_blessing(self):
+                self.clicks.append(("orig_blessing",))
+
+            def is_weekly_garden_completed(self):
+                return self._completed
+
+            def find_best_garden_feature(self):
+                if self._best_features:
+                    item = self._best_features.pop(0)
+                    return item() if callable(item) else item
+                return None
+
+            def find_one(self, name, **kwargs):
+                val = self._find_one_map.get(name)
+                if callable(val):
+                    return val(name, **kwargs)
+                if isinstance(val, list):
+                    return val.pop(0) if val else None
+                return val
+
+            def find_feature(self, name, **kwargs):
+                val = self._find_feature_map.get(name, [])
+                return val(name, **kwargs) if callable(val) else list(val)
+
+            def get_box_by_name(self, name):
+                return types.SimpleNamespace(name=name, confidence=1.0)
+
+            def ocr(self, *args, **kwargs):
+                if self._ocr_results:
+                    item = self._ocr_results.pop(0)
+                    return item() if callable(item) else item
+                return []
+
+            def is_garden_done(self, texts):
+                if self._done_checks:
+                    return self._done_checks.pop(0)
+                return False
+
+            def wait_feature(self, *args, **kwargs):
+                return False
+
+            def wait_book(self, *args, **kwargs):
+                return False
+
+            def run(self):
+                self.orig_ran = True
+
+        ww_mod = types.ModuleType("src.task.WWOneTimeTask")
+        ww_mod.WWOneTimeTask = _StubWWOneTimeTask  # type: ignore[attr-defined]
+        garden_mod = types.ModuleType("src.task.GardenTask")
+        garden_mod.GardenTask = _StubGardenTask  # type: ignore[attr-defined]
+        return _StubGardenTask, {
+            "src.task.WWOneTimeTask": ww_mod,
+            "src.task.GardenTask": garden_mod,
+        }
+
+    def test_install_hook_lazy_import_without_cv2_numpy_and_clean_uninstall(self):
+        import importlib
+        import sys
+        from unittest import mock
+        from plugins.headless_cloud import hooks
+
+        StubGardenTask, fake_mods = self._make_stub_garden_modules()
+        orig_run = StubGardenTask.run
+        orig_open = StubGardenTask.open_garden_weekly_page
+        orig_blessing = StubGardenTask._choose_first_blessing
+
+        # Block cv2 and numpy to prove garden_enhance imports & installs cleanly without them
+        blocked = {"cv2": None, "numpy": None, **fake_mods}
+        try:
+            with mock.patch.dict(sys.modules, blocked):
+                sys.modules.pop("plugins.headless_cloud.garden_enhance", None)
+                ge = importlib.import_module("plugins.headless_cloud.garden_enhance")
+                ok = ge.install_garden_task_hook(hooks._patch)
+                self.assertTrue(ok)
+                self.assertIsNot(StubGardenTask.run, orig_run)
+                self.assertIsNot(StubGardenTask.open_garden_weekly_page, orig_open)
+                self.assertIsNot(StubGardenTask._choose_first_blessing, orig_blessing)
+
+                # Helpers degrade safely without cv2/numpy
+                self.assertEqual(ge._score_cards_rarity(b"dummy"), [(1, 0.0, "default")])
+                self.assertTrue(ge._frames_similar(b"same", b"same"))
+                self.assertFalse(ge._frames_similar(b"a", b"b"))
+
+                # Safe open_garden_weekly_page delays (>= 1.0/1.0/2.5/1.5)
+                task = StubGardenTask()
+                task.open_garden_weekly_page()
+                self.assertGreaterEqual(task.sleeps[0], 1.0)
+                click_sleeps = [c[2] for c in task.clicks if c[0] == "click"]
+                self.assertEqual(len(click_sleeps), 3)
+                self.assertGreaterEqual(click_sleeps[0], 1.0)
+                self.assertGreaterEqual(click_sleeps[1], 2.5)
+                self.assertGreaterEqual(click_sleeps[2], 1.5)
+
+            hooks.uninstall_hooks()
+            self.assertIs(StubGardenTask.run, orig_run)
+            self.assertIs(StubGardenTask.open_garden_weekly_page, orig_open)
+            self.assertIs(StubGardenTask._choose_first_blessing, orig_blessing)
+        finally:
+            hooks.uninstall_hooks()
+
+    def test_endless_mode_skip_sc_tc_en_and_settlement_sleep(self):
+        import sys
+        import types
+        from unittest import mock
+        from plugins.headless_cloud import garden_enhance as ge, hooks
+
+        for prompt_text in ("无尽模式", "無盡模式", "Endless Mode"):
+            StubGardenTask, fake_mods = self._make_stub_garden_modules()
+            try:
+                with mock.patch.dict(sys.modules, fake_mods):
+                    ge.install_garden_task_hook(hooks._patch)
+                    task = StubGardenTask()
+                    restart_box = types.SimpleNamespace(name="a_garden_restart", confidence=0.95)
+                    back_box = types.SimpleNamespace(name="a_garden_back", confidence=0.95)
+                    task._find_one_map["a_garden_restart"] = restart_box
+                    task._find_one_map["a_garden_back"] = back_box
+                    # First settlement: endless prompt -> must click garden_back; second settlement: done -> exits loop
+                    task._ocr_results = [
+                        [types.SimpleNamespace(name=prompt_text)],
+                        [types.SimpleNamespace(name="6000/6000")],
+                    ]
+                    task._done_checks = [False, True]
+                    task.run()
+
+                    clicked_targets = [c[1][0] for c in task.clicks if c[0] == "click" and len(c[1]) == 1]
+                    self.assertNotIn(restart_box, clicked_targets, f"Should not restart on {prompt_text}")
+                    self.assertGreaterEqual(clicked_targets.count(back_box), 2)
+                    # Safe settlement sleep >= 2.0s before OCR
+                    self.assertIn(2.0, task.sleeps)
+            finally:
+                hooks.uninstall_hooks()
+
+    def test_max_run_seconds_raises_timeout_and_restores_priority_features(self):
+        import sys
+        from unittest import mock
+        from plugins.headless_cloud import garden_enhance as ge, hooks
+
+        StubGardenTask, fake_mods = self._make_stub_garden_modules()
+        orig_priority = ["garden_get_skip", "garden_not_interested_confirm"]
+        try:
+            with mock.patch.dict(sys.modules, fake_mods):
+                ge.install_garden_task_hook(hooks._patch)
+                task = StubGardenTask()
+                task.garden_priority_features = list(orig_priority)
+                # First monotonic() = t_start (0.0), second monotonic() = MAX_RUN_SECONDS + 1
+                ticks = iter([0.0, float(ge.MAX_RUN_SECONDS + 1)])
+                with mock.patch.object(ge.time, "monotonic", side_effect=lambda: next(ticks)):
+                    with self.assertRaises(TimeoutError):
+                        task.run()
+                # Must NOT log false completion
+                self.assertFalse(any("completed; limit reached" in m for m in task.logs))
+                # Must restore original garden_priority_features via try/finally
+                self.assertEqual(task.garden_priority_features, orig_priority)
+        finally:
+            hooks.uninstall_hooks()
+
+    def test_unrecoverable_exceptions_never_swallowed(self):
+        from plugins.headless_cloud import ServerMaintenanceError
+        from plugins.headless_cloud import garden_enhance as ge
+
+        class TaskDisabledException(Exception):
+            pass
+
+        for exc_cls in (TaskDisabledException, ServerMaintenanceError):
+            class _OcrFailTask:
+                def ocr(self, *a, **kw):
+                    raise exc_cls("stop now")
+
+            with self.assertRaises(exc_cls):
+                ge._read_speed_multiplier(_OcrFailTask())
+
+            class _VisionBoom:
+                min_confidence = 0.7
+
+                def try_consume_fallback_budget(self):
+                    return True
+
+                def locate_by_prompt(self, *a, **kw):
+                    raise exc_cls("stop now")
+
+            class _StuckTask:
+                frame = b"static"
+
+                def is_browser(self):
+                    return False
+
+                def log_info(self, msg):
+                    pass
+
+                def click(self, *a, **kw):
+                    pass
+
+                def send_key(self, *a, **kw):
+                    pass
+
+            with self.assertRaises(exc_cls):
+                ge._try_stuck_recovery(_StuckTask(), 1, lambda: _VisionBoom())
+
+    def test_garden_shop_buy_unchanged_loop_breaks_and_clicks_shop_close(self):
+        import sys
+        import types
+        from unittest import mock
+        from plugins.headless_cloud import garden_enhance as ge, hooks
+
+        StubGardenTask, fake_mods = self._make_stub_garden_modules()
+        try:
+            with mock.patch.dict(sys.modules, fake_mods):
+                ge.install_garden_task_hook(hooks._patch)
+                task = StubGardenTask()
+                task.frame = b"shop_screen_unaffordable_v1"
+
+                buy_box = types.SimpleNamespace(name="garden_shop_buy", confidence=0.95)
+                close_box = types.SimpleNamespace(name="garden_shop_close", confidence=0.92)
+                restart_box = types.SimpleNamespace(name="a_garden_restart", confidence=0.95)
+                back_box = types.SimpleNamespace(name="a_garden_back", confidence=0.95)
+
+                shop_closed = {"done": False}
+                buy_clicks = {"count": 0}
+                close_clicks = {"count": 0}
+
+                orig_click = task.click
+
+                def _tracking_click(*args, after_sleep=0.0):
+                    orig_click(*args, after_sleep=after_sleep)
+                    if args and args[0] is buy_box:
+                        buy_clicks["count"] += 1
+                    elif args and args[0] is close_box:
+                        close_clicks["count"] += 1
+                        shop_closed["done"] = True
+                        task.frame = b"post_shop_settlement_v2"
+
+                task.click = _tracking_click  # type: ignore[method-assign]
+                task.find_best_garden_feature = lambda: None if shop_closed["done"] else buy_box  # type: ignore[method-assign]
+                task._find_one_map["garden_shop_close"] = close_box
+                task._find_one_map["a_garden_restart"] = lambda *a, **kw: restart_box if shop_closed["done"] else None
+                task._find_one_map["a_garden_back"] = lambda *a, **kw: back_box if shop_closed["done"] else None
+                task._ocr_results = [[types.SimpleNamespace(name="6000/6000")]]
+                task._done_checks = [True]
+
+                task.run()
+                self.assertEqual(buy_clicks["count"], ge.MAX_CONSECUTIVE_SHOP_BUY_UNCHANGED)
+                self.assertEqual(close_clicks["count"], 1)
+        finally:
+            hooks.uninstall_hooks()
+
+    def test_cloud_dom_disconnect_recovery_skips_llm_and_stuck_cap_raises(self):
+        import sys
+        from unittest import mock
+        from plugins.headless_cloud import garden_enhance as ge, hooks
+
+        # 1. _try_stuck_recovery checks cloud DOM disconnect BEFORE calling LLM vision
+        llm_called = {"count": 0}
+
+        class _SpyVision:
+            min_confidence = 0.7
+
+            def try_consume_fallback_budget(self):
+                llm_called["count"] += 1
+                return True
+
+        class _CloudTask:
+            frame = b"cloud_error_frame"
+            logged_in = True
+
+            def is_browser(self):
+                return True
+
+            def log_info(self, msg):
+                pass
+
+            def click(self, *a, **kw):
+                raise AssertionError("Should not click random fallback when cloud DOM modal detected")
+
+            def send_key(self, *a, **kw):
+                raise AssertionError("Should not press ESC when cloud DOM modal detected")
+
+        with (
+            mock.patch.object(hooks, "_handle_cloud_dom_disconnect", return_value=True) as mock_dom,
+            mock.patch.object(hooks, "_is_cloud_web_lobby", return_value=False),
+        ):
+            outcome = ge._try_stuck_recovery(_CloudTask(), 1, lambda: _SpyVision())
+            self.assertEqual(outcome, "cloud_disconnect")
+            mock_dom.assert_called_once()
+            self.assertEqual(llm_called["count"], 0)
+
+        # 2. Degenerate full-screen LLM box is rejected and ESC path calls _focus_cloud_game_surface
+        class _BadBoxVision:
+            min_confidence = 0.7
+
+            def try_consume_fallback_budget(self):
+                return True
+
+            def locate_by_prompt(self, *a, **kw):
+                from plugins.headless_cloud.llm_vision import LlmVisionResult
+
+                return LlmVisionResult(found=True, box=(0.0, 0.0, 1.0, 1.0), confidence=0.95, reason="full")
+
+        esc_keys: list[str] = []
+        fallback_clicks: list[tuple[Any, ...]] = []
+
+        class _NormalStuckTask:
+            frame = b"stuck"
+
+            def is_browser(self):
+                return False
+
+            def log_info(self, msg):
+                pass
+
+            def click(self, *a, **kw):
+                fallback_clicks.append(a)
+
+            def send_key(self, key, after_sleep=0.0):
+                esc_keys.append(key)
+
+        with mock.patch.object(hooks, "_focus_cloud_game_surface", return_value=True) as mock_focus:
+            res_even = ge._try_stuck_recovery(_NormalStuckTask(), 2, lambda: _BadBoxVision())
+            self.assertEqual(res_even, "esc")
+            self.assertEqual(fallback_clicks, [])
+            self.assertEqual(esc_keys, ["esc"])
+            mock_focus.assert_called_once()
+
+        # 3. Consecutive stuck_attempts capped at MAX_STUCK_ATTEMPTS -> raises RuntimeError
+        StubGardenTask, fake_mods = self._make_stub_garden_modules()
+        try:
+            with mock.patch.dict(sys.modules, fake_mods):
+                ge.install_garden_task_hook(hooks._patch)
+                task = StubGardenTask()
+                task.frame = b"frozen_screen"
+                clock = [0.0]
+
+                def _advance_clock():
+                    clock[0] += ge.STUCK_STATIC_SECONDS + 1.0
+                    return clock[0]
+
+                with (
+                    mock.patch.object(ge, "MAX_STUCK_ATTEMPTS", 3),
+                    mock.patch.object(ge.time, "monotonic", side_effect=_advance_clock),
+                    mock.patch.object(ge, "_try_stuck_recovery", return_value="safe_click") as mock_rec,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "stuck recovery limit reached"):
+                        task.run()
+                    self.assertEqual(mock_rec.call_count, 3)
+        finally:
+            hooks.uninstall_hooks()
+
+    def test_card_rarity_scoring_beats_garden_get_purple_and_handles_gray_bgra(self):
+        import sys
+        import types
+        from unittest import mock
+        from plugins.headless_cloud import garden_enhance as ge, hooks
+
+        cv2, np = ge._import_cv2_np()
+        if cv2 is not None and np is not None:
+            # Build a 1080p BGR frame: slot 0 = purple, slot 1 = gold, slot 2 = red/pink
+            frame_bgr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            h, w = frame_bgr.shape[:2]
+            colors = [
+                (255, 50, 180),  # slot 0: purple
+                (0, 200, 255),   # slot 1: gold
+                (0, 0, 255),     # slot 2: red
+            ]
+            for idx, (rx1, ry1, rx2, ry2) in enumerate(ge.CARD_HEADER_ROIS):
+                frame_bgr[int(ry1 * h):int(ry2 * h), int(rx1 * w):int(rx2 * w)] = colors[idx]
+
+            ranked = ge._score_cards_rarity(frame_bgr)
+            self.assertEqual(ranked[0][0], 2)
+            self.assertEqual(ranked[0][2], "red")
+            self.assertEqual(ranked[1][0], 1)
+            self.assertEqual(ranked[1][2], "gold")
+            self.assertEqual(ranked[2][0], 0)
+            self.assertEqual(ranked[2][2], "purple")
+
+            # 4-channel BGRA works cleanly without cv2.error
+            frame_bgra = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2BGRA)
+            ranked_bgra = ge._score_cards_rarity(frame_bgra)
+            self.assertEqual(ranked_bgra[0][0], 2)
+            self.assertEqual(ranked_bgra[0][2], "red")
+            self.assertTrue(ge._frames_similar(frame_bgra, frame_bgra.copy()))
+
+            # 2D grayscale guarded cleanly without cv2.error
+            frame_gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+            self.assertEqual(ge._score_cards_rarity(frame_gray), [(1, 0.0, "default")])
+            self.assertTrue(ge._frames_similar(frame_gray, frame_gray.copy()))
+
+        # End-to-end inside _enhanced_run: red/gold card from _score_cards_rarity beats garden_get_purple!
+        StubGardenTask, fake_mods = self._make_stub_garden_modules()
+        try:
+            with mock.patch.dict(sys.modules, fake_mods):
+                ge.install_garden_task_hook(hooks._patch)
+                task = StubGardenTask()
+                skip_box = types.SimpleNamespace(name="garden_get_skip", confidence=0.95)
+                purple_box = types.SimpleNamespace(name="garden_get_purple", confidence=0.95)
+                restart_box = types.SimpleNamespace(name="a_garden_restart", confidence=0.95)
+                back_box = types.SimpleNamespace(name="a_garden_back", confidence=0.95)
+
+                task._best_features = [skip_box]
+                task._find_one_map["garden_get_purple"] = purple_box
+                task._find_one_map["garden_get_gold"] = None
+                task._find_one_map["a_garden_restart"] = restart_box
+                task._find_one_map["a_garden_back"] = back_box
+                task._ocr_results = [[types.SimpleNamespace(name="6000/6000")]]
+                task._done_checks = [True]
+
+                with mock.patch.object(
+                    ge,
+                    "_score_cards_rarity",
+                    return_value=[(2, 4.8, "red"), (0, 2.9, "purple"), (1, 1.5, "blue")],
+                ):
+                    task.run()
+
+                # Must have clicked slot 2's safe center (red), NOT purple_box!
+                coord_clicks = [c[1] for c in task.clicks if c[0] == "click" and len(c[1]) == 2]
+                self.assertIn(ge.CARD_SAFE_CENTERS[2], coord_clicks)
+                obj_clicks = [c[1][0] for c in task.clicks if c[0] == "click" and len(c[1]) == 1]
+                self.assertNotIn(purple_box, obj_clicks)
+        finally:
+            hooks.uninstall_hooks()
+
+    def test_ensure_max_speed_and_not_interested_empty_guard(self):
+        import sys
+        import types
+        from unittest import mock
+        from plugins.headless_cloud import garden_enhance as ge, hooks
+
+        # 1. _ensure_max_speed uses after_sleep >= 0.5 and returns False when nxt is None
+        class _SpeedTask:
+            def __init__(self, seq):
+                self.seq = list(seq)
+                self.clicks = []
+                self.logs = []
+
+            def ocr(self, *a):
+                v = self.seq.pop(0) if self.seq else None
+                return [types.SimpleNamespace(name=v)] if v is not None else []
+
+            def click(self, x, y, after_sleep=0.0):
+                self.clicks.append((x, y, after_sleep))
+
+            def log_info(self, msg):
+                self.logs.append(msg)
+
+        t_fail = _SpeedTask(["x 1.0", None])
+        self.assertFalse(ge._ensure_max_speed(t_fail))
+        self.assertEqual(len(t_fail.clicks), 1)
+        self.assertGreaterEqual(t_fail.clicks[0][2], 0.5)
+
+        t_wrap = _SpeedTask(["x 1.0", "x 2.0", "x 1.0", "x 2.0"])
+        self.assertTrue(ge._ensure_max_speed(t_wrap))
+        self.assertTrue(all(c[2] >= 0.5 for c in t_wrap.clicks))
+
+        # 2. garden_not_interested when find_feature returns [] falls back to target (no IndexError)
+        StubGardenTask, fake_mods = self._make_stub_garden_modules()
+        try:
+            with mock.patch.dict(sys.modules, fake_mods):
+                ge.install_garden_task_hook(hooks._patch)
+                task = StubGardenTask()
+                ni_box = types.SimpleNamespace(name="garden_not_interested", confidence=0.9)
+                restart_box = types.SimpleNamespace(name="a_garden_restart", confidence=0.95)
+                back_box = types.SimpleNamespace(name="a_garden_back", confidence=0.95)
+
+                task._best_features = [ni_box]
+                task._find_feature_map["garden_not_interested"] = []
+                task._find_one_map["a_garden_restart"] = restart_box
+                task._find_one_map["a_garden_back"] = back_box
+                task._ocr_results = [[types.SimpleNamespace(name="6000/6000")]]
+                task._done_checks = [True]
+
+                task.run()
+                obj_clicks = [c[1][0] for c in task.clicks if c[0] == "click" and len(c[1]) == 1]
+                self.assertIn(ni_box, obj_clicks)
+        finally:
+            hooks.uninstall_hooks()
 
 
 if __name__ == "__main__":

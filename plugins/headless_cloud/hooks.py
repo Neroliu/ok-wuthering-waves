@@ -1036,7 +1036,7 @@ def install_hooks(
         logger.debug("Skipping BaseWWTask.esc_world_confirm hook: %s", e)
         installed["cloud_esc_world_confirm_guard"] = False
 
-    # 15. Enhance GardenTask (weekly garden) in headless cloud mode without touching src/
+    # 16. Enhance GardenTask (weekly garden) in headless cloud mode without touching src/
     try:
         from plugins.headless_cloud.garden_enhance import install_garden_task_hook
 

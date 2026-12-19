@@ -7,14 +7,17 @@ merges conflict-free and fully reversible via ``uninstall_hooks()``.
 Enhancements:
 - Prioritize ``garden_tip_close`` to dismiss glossary/tip modals immediately.
 - Rank 3 card slots via OpenCV HSV header rarity (red/pink > gold > purple >
-  blue > green) and click portrait-top safe zones to avoid text hyperlinks.
-- Prioritize ``garden_shop_buy`` so runs buy relics before closing the shop.
-- Trim redundant per-step sleeps for faster weekly clears (~12.5 min / run).
-- On stage-clear settlement ("无尽" / "endless"), click ``a_garden_back`` to
-  start a fresh run instead of wasting playtime in endless mode.
-- Detect static stuck screens via frame-diff motion, recover via configured
-  LLM vision fallback (respecting budget/cooldown) or safe dismiss/ESC, and
-  enforce a 40-minute hard runtime guard.
+  blue > green) before falling back to purple template matching, and click
+  portrait-top safe zones to avoid text hyperlinks.
+- Prioritize ``garden_shop_buy`` so runs buy relics before closing the shop,
+  with consecutive unchanged-frame detection to exit cleanly when unaffordable.
+- Maximize garden speed multiplier with cloud-RTT-safe OCR verification.
+- On stage-clear settlement ("无尽" / "無盡" / "endless"), click ``a_garden_back``
+  to start a fresh run instead of wasting playtime in endless mode.
+- Detect Kuro Cloud DOM disconnect modals / web lobby drops and static stuck
+  screens, recover via cloud reconnect, configured LLM vision fallback
+  (rejecting degenerate boxes and respecting budget/cooldown), or safe
+  dismiss/ESC, and enforce bounded stuck-recovery & 40-minute runtime guards.
 """
 
 from __future__ import annotations
@@ -24,13 +27,17 @@ import re
 import time
 from typing import Any, Callable
 
-import cv2
-import numpy as np
-
 logger = logging.getLogger("headless_cloud.garden_enhance")
 
 MAX_RUN_SECONDS = 40 * 60
 STUCK_STATIC_SECONDS = 15.0
+MAX_STUCK_ATTEMPTS = 12
+MAX_CONSECUTIVE_SHOP_BUY_UNCHANGED = 3
+MAX_CLOUD_RECOVERIES = 3
+CLOUD_HEALTH_CHECK_INTERVAL = 3.0
+FRAME_SIMILAR_THRESHOLD = 0.006
+CARD_RARITY_MIN_SCORE = 0.05
+SPEED_CLICK_AFTER_SLEEP = 0.5
 
 # Top-bar speed multiplier pill ("× 1.0" -> max speed) in normalized 16:9 coordinates
 SPEED_ROI: tuple[float, float, float, float] = (0.625, 0.030, 0.710, 0.095)
@@ -56,24 +63,133 @@ ENHANCED_PRIORITY_FEATURES: list[str] = [
     "garden_shop_buy",
 ]
 
+_FALLBACK_UNRECOVERABLE_ERROR_NAMES = frozenset(
+    {
+        "TaskDisabledException",
+        "FinishedException",
+        "ServerMaintenanceError",
+        "CharDeadException",
+        "CharRevivedException",
+    }
+)
 
-def _compute_frame_motion(task_obj: Any, prev_small_gray: np.ndarray | None) -> tuple[float, np.ndarray | None]:
+
+def _is_unrecoverable_error(err: BaseException) -> bool:
+    """Return True for task-control / fatal errors that must never be swallowed."""
+    if isinstance(err, (KeyboardInterrupt, SystemExit)):
+        return True
+    try:
+        from plugins.headless_cloud.hooks import _is_unrecoverable_task_error
+
+        if _is_unrecoverable_task_error(err):
+            return True
+    except Exception:
+        pass
+    return type(err).__name__ in _FALLBACK_UNRECOVERABLE_ERROR_NAMES
+
+
+def _import_cv2_np() -> tuple[Any, Any] | tuple[None, None]:
+    """Lazily import cv2 and numpy so stdlib-only imports and unit tests never fail."""
+    try:
+        import cv2
+        import numpy as np
+
+        return cv2, np
+    except Exception:
+        return None, None
+
+
+def _frame_to_sig(frame: Any) -> Any:
+    """Convert a frame into a compact comparable signature (downsampled gray or raw bytes)."""
+    if frame is None:
+        return None
+    cv2, np = _import_cv2_np()
+    if cv2 is not None and np is not None and isinstance(frame, np.ndarray):
+        if frame.size == 0:
+            return None
+        if frame.ndim == 2:
+            gray = frame
+        elif frame.ndim == 3 and frame.shape[2] == 3:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        elif frame.ndim == 3 and frame.shape[2] == 4:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
+        elif frame.ndim == 3 and frame.shape[2] == 1:
+            gray = frame[:, :, 0]
+        else:
+            return None
+        return cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
+
+    if isinstance(frame, (bytes, bytearray)):
+        return bytes(frame)
+    if isinstance(frame, str):
+        return frame
+    tobytes_fn = getattr(frame, "tobytes", None)
+    if callable(tobytes_fn):
+        try:
+            return tobytes_fn()
+        except Exception:
+            return None
+    return None
+
+
+def _frame_sigs_similar(sig_a: Any, sig_b: Any, threshold: float = FRAME_SIMILAR_THRESHOLD) -> bool:
+    """Return True when two frame signatures are visually unchanged."""
+    if sig_a is None or sig_b is None:
+        return False
+    if isinstance(sig_a, (bytes, str)) and isinstance(sig_b, (bytes, str)):
+        return sig_a == sig_b
+    _, np = _import_cv2_np()
+    if (
+        np is not None
+        and isinstance(sig_a, np.ndarray)
+        and isinstance(sig_b, np.ndarray)
+        and sig_a.shape == sig_b.shape
+    ):
+        return float(np.abs(sig_a - sig_b).mean()) < threshold
+    return False
+
+
+def _frames_similar(frame_a: Any, frame_b: Any, threshold: float = FRAME_SIMILAR_THRESHOLD) -> bool:
+    """Return True when two raw frames look visually identical (diff below threshold)."""
+    if frame_a is None or frame_b is None:
+        return False
+    return _frame_sigs_similar(_frame_to_sig(frame_a), _frame_to_sig(frame_b), threshold=threshold)
+
+
+def _compute_frame_motion(task_obj: Any, prev_small_gray: Any) -> tuple[float, Any]:
     """Compute downsampled frame diff (0..1) to detect static stuck screens."""
     frame = getattr(task_obj, "frame", None)
-    if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+    sig = _frame_to_sig(frame)
+    if sig is None:
         return 1.0, prev_small_gray
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    small = cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
     if prev_small_gray is None:
-        return 1.0, small
-    diff = float(np.abs(small - prev_small_gray).mean())
-    return diff, small
+        return 1.0, sig
+    if isinstance(sig, (bytes, str)) and isinstance(prev_small_gray, (bytes, str)):
+        return (0.0 if sig == prev_small_gray else 1.0), sig
+    _, np = _import_cv2_np()
+    if (
+        np is not None
+        and isinstance(sig, np.ndarray)
+        and isinstance(prev_small_gray, np.ndarray)
+        and sig.shape == prev_small_gray.shape
+    ):
+        diff = float(np.abs(sig - prev_small_gray).mean())
+        return diff, sig
+    return 1.0, sig
 
 
 def _score_cards_rarity(frame: Any) -> list[tuple[int, float, str]]:
     """Score 3 card slots by header rarity color (red/pink > gold > purple > blue > green)."""
-    if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+    if frame is None:
         return [(1, 0.0, "default")]
+    cv2, np = _import_cv2_np()
+    if cv2 is None or np is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+        return [(1, 0.0, "default")]
+    if frame.ndim == 2:
+        return [(1, 0.0, "default")]
+    if frame.ndim != 3 or frame.shape[2] not in (3, 4):
+        return [(1, 0.0, "default")]
+
     h, w = frame.shape[:2]
     results: list[tuple[int, float, str]] = []
     for idx, (rx1, ry1, rx2, ry2) in enumerate(CARD_HEADER_ROIS):
@@ -83,6 +199,8 @@ def _score_cards_rarity(frame: Any) -> list[tuple[int, float, str]]:
         if patch.size == 0:
             results.append((idx, 0.0, "empty"))
             continue
+        if patch.shape[2] == 4:
+            patch = cv2.cvtColor(patch, cv2.COLOR_BGRA2BGR)
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
         hue = hsv[:, :, 0].astype(np.float32) * 2.0  # 0..360 deg
         sat = hsv[:, :, 1].astype(np.float32) / 255.0
@@ -107,7 +225,9 @@ def _read_speed_multiplier(task_obj: Any) -> float | None:
     """OCR the top-bar speed pill (e.g. '× 1.0', '× 2.0') and return its float value."""
     try:
         texts = task_obj.ocr(*SPEED_ROI)
-    except Exception:
+    except Exception as err:
+        if _is_unrecoverable_error(err):
+            raise
         return None
     joined = " ".join(str(getattr(box, "name", box)) for box in (texts or []))
     match = _SPEED_NUM_RE.search(joined)
@@ -125,18 +245,20 @@ def _ensure_max_speed(task_obj: Any) -> bool:
 
     Automatically handles any tier table (e.g. 1.0->1.5->2.0 or 1.0->2.0->3.0)
     by stepping up while the OCR value increases and stepping back up if a click
-    wraps around to 1.0. Returns True once speed has been verified/maximized.
+    wraps around to 1.0. Returns True only once speed has been verified/maximized.
     """
     cur = _read_speed_multiplier(task_obj)
     if cur is None:
         return False
     best = cur
     steps_to_best = 0
+    nxt: float | None = None
+    verified = False
     for step in range(1, 5):
-        task_obj.click(*SPEED_CLICK, after_sleep=0.28)
+        task_obj.click(*SPEED_CLICK, after_sleep=SPEED_CLICK_AFTER_SLEEP)
         nxt = _read_speed_multiplier(task_obj)
         if nxt is None:
-            break
+            return False
         if nxt > best + 0.05:
             best = nxt
             steps_to_best = step
@@ -145,22 +267,69 @@ def _ensure_max_speed(task_obj: Any) -> bool:
             # Wrapped around to lower tier (e.g. 1.0): click back up to best
             for _ in range(4):
                 if nxt is not None and abs(nxt - best) < 0.05:
+                    verified = True
                     break
-                task_obj.click(*SPEED_CLICK, after_sleep=0.28)
+                task_obj.click(*SPEED_CLICK, after_sleep=SPEED_CLICK_AFTER_SLEEP)
                 nxt = _read_speed_multiplier(task_obj)
+            if nxt is not None and abs(nxt - best) < 0.05:
+                verified = True
             break
         # Unchanged value -> already at max or non-interactive
+        verified = True
         break
+
+    if not verified and nxt is not None and best > cur + 0.05:
+        verified = True
+    if not verified:
+        return False
     task_obj.log_info(f"GardenTask speed maximized: {cur:.1f}x -> {best:.1f}x (steps={steps_to_best})")
     return True
+
+
+def _check_cloud_disconnect_or_lobby(task_obj: Any) -> bool:
+    """Check Kuro Cloud HTML DOM disconnect modals or unexpected web-lobby drop.
+
+    Returns True when a cloud disconnect modal was dismissed or web lobby was detected
+    (with ``task_obj.logged_in = False`` set so the caller can reconnect via ``ensure_main``).
+    """
+    is_browser = getattr(task_obj, "is_browser", None)
+    if callable(is_browser):
+        try:
+            if not is_browser():
+                return False
+        except Exception as err:
+            if _is_unrecoverable_error(err):
+                raise
+            return False
+
+    from plugins.headless_cloud.hooks import _handle_cloud_dom_disconnect, _is_cloud_web_lobby
+
+    if _handle_cloud_dom_disconnect(task_obj):
+        return True
+    if _is_cloud_web_lobby(task_obj):
+        logger.warning(
+            "GardenTask detected Kuro Cloud web lobby mid-run; resetting logged_in=False to re-enter game."
+        )
+        log_info = getattr(task_obj, "log_info", None)
+        if callable(log_info):
+            log_info("GardenTask cloud lobby detected mid-run; resetting logged_in to re-enter")
+        try:
+            task_obj.logged_in = False
+        except Exception:
+            pass
+        return True
+    return False
 
 
 def _try_stuck_recovery(
     task_obj: Any,
     attempt: int,
     llm_vision_getter: Callable[[], Any] | None,
-) -> None:
-    """Attempt to recover from an unknown static screen (glossary/popup/overlay)."""
+) -> str:
+    """Attempt to recover from an unknown static screen (cloud error/glossary/popup/overlay)."""
+    if _check_cloud_disconnect_or_lobby(task_obj):
+        return "cloud_disconnect"
+
     task_obj.log_info(f"GardenTask static screen detected (attempt={attempt}), attempting recovery")
     vision = llm_vision_getter() if callable(llm_vision_getter) else None
     frame = getattr(task_obj, "frame", None)
@@ -175,18 +344,40 @@ def _try_stuck_recovery(
                 min_conf = max(0.65, float(getattr(vision, "min_confidence", 0.7) or 0.7))
                 if res.found and res.box is not None and (res.confidence or 0.0) >= min_conf:
                     x1, y1, x2, y2 = res.box
-                    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-                    task_obj.log_info(f"GardenTask LLM recovery click ({cx:.3f}, {cy:.3f}): {res.reason}")
-                    task_obj.click(cx, cy, after_sleep=0.5)
-                    return
-        except Exception as e:
-            logger.debug("GardenTask LLM recovery skipped: %s", e)
+                    bw, bh = abs(x2 - x1), abs(y2 - y1)
+                    if bw > 0.9 and bh > 0.9:
+                        logger.info(
+                            "GardenTask LLM recovery candidate rejected: degenerate full-screen box (%.3f,%.3f,%.3f,%.3f)",
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                        )
+                    else:
+                        cx = max(0.0, min(1.0, (x1 + x2) / 2.0))
+                        cy = max(0.0, min(1.0, (y1 + y2) / 2.0))
+                        task_obj.log_info(f"GardenTask LLM recovery click ({cx:.3f}, {cy:.3f}): {res.reason}")
+                        task_obj.click(cx, cy, after_sleep=0.5)
+                        return "llm_click"
+        except Exception as err:
+            if _is_unrecoverable_error(err):
+                raise
+            logger.debug("GardenTask LLM recovery skipped: %s", err)
 
-    # Fallback: close glossary/tip modal at top-right safe zone or press ESC
+    # Fallback: close glossary/tip modal at top-right safe zone or focus + press ESC
     if attempt % 2 == 1:
         task_obj.click(0.818, 0.215, after_sleep=0.3)
-    else:
-        task_obj.send_key("esc", after_sleep=0.4)
+        return "safe_click"
+
+    try:
+        from plugins.headless_cloud.hooks import _focus_cloud_game_surface
+
+        _focus_cloud_game_surface(task_obj)
+    except Exception as err:
+        if _is_unrecoverable_error(err):
+            raise
+    task_obj.send_key("esc", after_sleep=0.4)
+    return "esc"
 
 
 def install_garden_task_hook(
@@ -200,10 +391,10 @@ def install_garden_task_hook(
 
     def _enhanced_open_garden_weekly_page(self_task: Any) -> None:
         self_task.openF2Book("gray_book_quest")
-        self_task.sleep(0.6)
-        self_task.click(0.343, 0.129, after_sleep=0.7)
+        self_task.sleep(1.0)
+        self_task.click(0.343, 0.129, after_sleep=1.0)
+        self_task.click(0.927, 0.893, after_sleep=3.0)
         self_task.click(0.927, 0.893, after_sleep=2.0)
-        self_task.click(0.927, 0.893, after_sleep=1.2)
 
     def _enhanced_choose_first_blessing(self_task: Any) -> None:
         self_task.click(965 / 1920, 860 / 1080, after_sleep=1.0)
@@ -211,124 +402,244 @@ def install_garden_task_hook(
         self_task.click(1600 / 1920, 900 / 1080, after_sleep=1.0)
 
     def _enhanced_run(self_task: Any) -> None:
-        # Ensure enhanced priority order on this instance without modifying src/
+        had_priority = hasattr(self_task, "garden_priority_features")
+        orig_priority = list(getattr(self_task, "garden_priority_features", [])) if had_priority else None
         self_task.garden_priority_features = list(ENHANCED_PRIORITY_FEATURES)
 
-        WWOneTimeTask.run(self_task)
-        self_task.ensure_main()
-        self_task.open_garden_weekly_page()
-        if self_task.is_weekly_garden_completed():
-            self_task.log_info(self_task.tr("Garden task completed; limit reached"), notify=True)
-            return
-        self_task.click(0.246, 0.486, after_sleep=0.6)
+        try:
+            WWOneTimeTask.run(self_task)
+            self_task.ensure_main()
+            self_task.open_garden_weekly_page()
+            if self_task.is_weekly_garden_completed():
+                self_task.log_info(self_task.tr("Garden task completed; limit reached"), notify=True)
+                return
+            self_task.click(0.246, 0.486, after_sleep=1.0)
 
-        t_start = time.monotonic()
-        unknown_since: float | None = None
-        stuck_attempts = 0
-        prev_small_gray: np.ndarray | None = None
-        speed_maximized = False
+            t_start = time.monotonic()
+            unknown_since: float | None = None
+            stuck_attempts = 0
+            prev_small_gray: Any = None
+            speed_maximized = False
+            shop_buy_unchanged = 0
+            shop_buy_cooldown_sig: Any = None
+            shop_close_fallback_clicks = 0
+            cloud_recoveries = 0
+            last_cloud_check = t_start - CLOUD_HEALTH_CHECK_INTERVAL
 
-        while True:
-            now = time.monotonic()
-            if (now - t_start) >= MAX_RUN_SECONDS:
-                self_task.log_error(
-                    f"GardenTask reached max runtime guard ({MAX_RUN_SECONDS}s), stopping safely."
+            def _recover_from_cloud_disconnect() -> bool:
+                """Re-enter game and weekly garden after cloud disconnect/lobby drop.
+
+                Returns True if weekly garden is already completed so the caller should finish.
+                """
+                nonlocal cloud_recoveries, unknown_since, stuck_attempts, prev_small_gray
+                nonlocal speed_maximized, shop_buy_unchanged, shop_buy_cooldown_sig, shop_close_fallback_clicks
+                cloud_recoveries += 1
+                if cloud_recoveries > MAX_CLOUD_RECOVERIES:
+                    msg = f"Garden task cloud disconnect recovery limit reached ({MAX_CLOUD_RECOVERIES})"
+                    self_task.log_error(msg)
+                    raise RuntimeError(msg)
+                self_task.log_info(
+                    f"GardenTask recovering from cloud disconnect ({cloud_recoveries}/{MAX_CLOUD_RECOVERIES})"
                 )
-                break
-
-            self_task.sleep(0.08)
-            target = self_task.find_best_garden_feature()
-            if target:
+                self_task.ensure_main()
+                self_task.open_garden_weekly_page()
+                if self_task.is_weekly_garden_completed():
+                    self_task.log_info(self_task.tr("Garden task completed; limit reached"), notify=True)
+                    return True
+                self_task.click(0.246, 0.486, after_sleep=1.0)
                 unknown_since = None
                 stuck_attempts = 0
-                self_task.info_set("current task", target.name)
+                prev_small_gray = None
+                speed_maximized = False
+                shop_buy_unchanged = 0
+                shop_buy_cooldown_sig = None
+                shop_close_fallback_clicks = 0
+                return False
 
-                if target.name == "garden_tip_close":
-                    self_task.log_info(f"dismiss garden_tip_close {target.confidence:.3f}")
-                    self_task.click(target, after_sleep=0.25)
-                    continue
+            while True:
+                now = time.monotonic()
+                if (now - t_start) >= MAX_RUN_SECONDS:
+                    msg = f"Garden task timed out after {MAX_RUN_SECONDS}s"
+                    self_task.log_error(msg)
+                    raise TimeoutError(msg)
 
-                if target.name == "garden_get_skip":
-                    self_task.sleep(0.35)
-                    self_task.log_info(self_task.tr("click garden_get_confirm"))
-                    if gold := self_task.find_one("garden_get_gold", horizontal_variance=0.9):
-                        self_task.click(gold, after_sleep=0.35)
-                    elif purple := self_task.find_one("garden_get_purple", horizontal_variance=0.9):
-                        self_task.click(purple, after_sleep=0.35)
-                    else:
-                        ranked = _score_cards_rarity(getattr(self_task, "frame", None))
-                        best_idx, best_score, tier = ranked[0]
-                        cx, cy = CARD_SAFE_CENTERS[best_idx]
-                        self_task.log_info(f"pick card slot={best_idx} tier={tier} score={best_score:.3f}")
-                        self_task.click(cx, cy, after_sleep=0.30)
-                    self_task.click(self_task.get_box_by_name("garden_get_confirm_gray"), after_sleep=0.40)
-                    continue
+                if (now - last_cloud_check) >= CLOUD_HEALTH_CHECK_INTERVAL:
+                    last_cloud_check = now
+                    if _check_cloud_disconnect_or_lobby(self_task):
+                        if _recover_from_cloud_disconnect():
+                            return
+                        continue
 
-                if target.name == "garden_not_interested":
-                    not_interested = self_task.find_feature("garden_not_interested", vertical_variance=0.4)
-                    self_task.click(not_interested[-1], after_sleep=0.35)
-                    self_task.click(self_task.get_box_by_name("garden_not_interested_confirm"), after_sleep=0.45)
-                    continue
+                self_task.sleep(0.08)
+                target = self_task.find_best_garden_feature()
+                if target:
+                    if target.name == "garden_shop_buy":
+                        cur_sig = _frame_to_sig(getattr(self_task, "frame", None))
+                        if shop_buy_cooldown_sig is not None:
+                            if _frame_sigs_similar(cur_sig, shop_buy_cooldown_sig):
+                                shop_close = self_task.find_one("garden_shop_close")
+                                if shop_close is not None and shop_close_fallback_clicks < 2:
+                                    shop_close_fallback_clicks += 1
+                                    self_task.log_info("garden_shop_buy on cooldown (unchanged); clicking garden_shop_close")
+                                    self_task.click(shop_close, after_sleep=0.40)
+                                    continue
+                                # Shop still unchanged and close unavailable/ineffective: fall through to stuck recovery
+                                target = None
+                            else:
+                                shop_buy_cooldown_sig = None
+                                shop_close_fallback_clicks = 0
+                                shop_buy_unchanged = 0
 
-                if target.name == "garden_shop_buy":
-                    self_task.log_info(f"click garden_shop_buy {target.confidence:.3f}")
-                    self_task.click(target, after_sleep=0.35)
-                    continue
+                    if target is not None:
+                        if target.name != "garden_shop_buy":
+                            unknown_since = None
+                            stuck_attempts = 0
+                            shop_buy_unchanged = 0
+                            if shop_buy_cooldown_sig is not None:
+                                cur_sig = _frame_to_sig(getattr(self_task, "frame", None))
+                                if not _frame_sigs_similar(cur_sig, shop_buy_cooldown_sig):
+                                    shop_buy_cooldown_sig = None
+                                    shop_close_fallback_clicks = 0
+                        self_task.info_set("current task", target.name)
 
-                if target.name == "garden_start_game":
-                    speed_maximized = False
-                    self_task._choose_first_blessing()
+                        if target.name == "garden_tip_close":
+                            self_task.log_info(f"dismiss garden_tip_close {target.confidence:.3f}")
+                            self_task.click(target, after_sleep=0.25)
+                            continue
 
-                if target.name == "garden_next_day" and not speed_maximized:
-                    speed_maximized = _ensure_max_speed(self_task)
+                        if target.name == "garden_get_skip":
+                            self_task.sleep(0.35)
+                            self_task.log_info(self_task.tr("click garden_get_confirm"))
+                            ranked = _score_cards_rarity(getattr(self_task, "frame", None))
+                            best_idx, best_score, tier = ranked[0]
+                            if best_score >= CARD_RARITY_MIN_SCORE and tier in ("red", "gold"):
+                                cx, cy = CARD_SAFE_CENTERS[best_idx]
+                                self_task.log_info(f"pick card slot={best_idx} tier={tier} score={best_score:.3f}")
+                                self_task.click(cx, cy, after_sleep=0.35)
+                            elif gold := self_task.find_one("garden_get_gold", horizontal_variance=0.9):
+                                self_task.click(gold, after_sleep=0.35)
+                            elif purple := self_task.find_one("garden_get_purple", horizontal_variance=0.9):
+                                self_task.click(purple, after_sleep=0.35)
+                            else:
+                                cx, cy = CARD_SAFE_CENTERS[best_idx]
+                                self_task.log_info(f"pick card slot={best_idx} tier={tier} score={best_score:.3f}")
+                                self_task.click(cx, cy, after_sleep=0.30)
+                            self_task.click(self_task.get_box_by_name("garden_get_confirm_gray"), after_sleep=0.40)
+                            continue
 
-                self_task.log_info(
-                    self_task.tr("click {name} {confidence:.3f}").format(
-                        name=target.name, confidence=target.confidence
-                    )
-                )
-                after = 0.25 if target.name in ("garden_next_day", "garden_confirm", "garden_shop_close") else 0.55
-                self_task.click(target, after_sleep=after)
-            else:
+                        if target.name == "garden_not_interested":
+                            not_interested = self_task.find_feature("garden_not_interested", vertical_variance=0.4)
+                            self_task.click(not_interested[-1] if not_interested else target, after_sleep=0.35)
+                            self_task.click(self_task.get_box_by_name("garden_not_interested_confirm"), after_sleep=0.45)
+                            continue
+
+                        if target.name == "garden_shop_buy":
+                            before_frame = getattr(self_task, "frame", None)
+                            before_sig = _frame_to_sig(before_frame)
+                            self_task.log_info(f"click garden_shop_buy {target.confidence:.3f}")
+                            self_task.click(target, after_sleep=0.35)
+                            after_frame = getattr(self_task, "frame", None)
+                            after_sig = _frame_to_sig(after_frame)
+                            if _frame_sigs_similar(before_sig, after_sig):
+                                shop_buy_unchanged += 1
+                                if shop_buy_unchanged >= MAX_CONSECUTIVE_SHOP_BUY_UNCHANGED:
+                                    self_task.log_info(
+                                        f"garden_shop_buy unchanged for {shop_buy_unchanged} consecutive clicks; "
+                                        "closing shop"
+                                    )
+                                    shop_buy_unchanged = 0
+                                    shop_buy_cooldown_sig = after_sig
+                                    shop_close_fallback_clicks = 0
+                                    shop_close = self_task.find_one("garden_shop_close")
+                                    if shop_close is not None:
+                                        self_task.click(shop_close, after_sleep=0.40)
+                            else:
+                                shop_buy_unchanged = 0
+                                shop_buy_cooldown_sig = None
+                                shop_close_fallback_clicks = 0
+                                unknown_since = None
+                                stuck_attempts = 0
+                            continue
+
+                        if target.name == "garden_start_game":
+                            speed_maximized = False
+                            self_task._choose_first_blessing()
+
+                        if target.name == "garden_next_day" and not speed_maximized:
+                            speed_maximized = _ensure_max_speed(self_task)
+
+                        self_task.log_info(
+                            self_task.tr("click {name} {confidence:.3f}").format(
+                                name=target.name, confidence=target.confidence
+                            )
+                        )
+                        after = (
+                            0.25
+                            if target.name in ("garden_next_day", "garden_confirm", "garden_shop_close")
+                            else 0.55
+                        )
+                        self_task.click(target, after_sleep=after)
+                        continue
+
                 garden_restart = self_task.find_one("a_garden_restart")
                 garden_back = self_task.find_one("a_garden_back")
                 if garden_restart and garden_back:
                     unknown_since = None
                     stuck_attempts = 0
-                    self_task.sleep(1.2)
+                    shop_buy_unchanged = 0
+                    shop_buy_cooldown_sig = None
+                    shop_close_fallback_clicks = 0
+                    # Safe settlement sleep matching upstream (prevents premature OCR before fade-in)
+                    self_task.sleep(2.0)
                     texts = self_task.ocr(0.373, 0.346, 0.859, 0.615)
                     self_task.log_info(self_task.tr("Garden finished: {texts}").format(texts=texts))
                     if self_task.is_garden_done(texts):
-                        self_task.click(garden_back, after_sleep=0.8)
-                        if self_task.wait_feature("garden_start_game", settle_time=0.6, time_out=5):
-                            self_task.back(after_sleep=0.6)
+                        self_task.click(garden_back, after_sleep=1.0)
+                        if self_task.wait_feature("garden_start_game", settle_time=0.8, time_out=5):
+                            self_task.back(after_sleep=0.8)
                         if self_task.wait_book("gray_book_quest", time_out=30):
-                            self_task.click(0.927, 0.893, after_sleep=1.5)
-                            self_task.click(0.927, 0.893, after_sleep=0.8)
+                            self_task.click(0.927, 0.893, after_sleep=2.0)
+                            self_task.click(0.927, 0.893, after_sleep=1.0)
                         break
-                    ocr_joined = " ".join(str(getattr(box, "name", box)) for box in texts)
-                    if "无尽" in ocr_joined or "endless" in ocr_joined.lower():
+                    ocr_joined = " ".join(str(getattr(box, "name", box)) for box in (texts or []))
+                    if "无尽" in ocr_joined or "無盡" in ocr_joined or "endless" in ocr_joined.lower():
                         self_task.log_info("Garden cleared (endless prompt detected); returning to lobby for a fresh run")
                         speed_maximized = False
-                        self_task.click(garden_back, after_sleep=0.8)
+                        self_task.click(garden_back, after_sleep=1.0)
                     else:
                         speed_maximized = False
-                        self_task.click(garden_restart, after_sleep=0.6)
+                        self_task.click(garden_restart, after_sleep=1.0)
                     continue
 
                 motion, prev_small_gray = _compute_frame_motion(self_task, prev_small_gray)
-                if motion < 0.006:
+                if motion < FRAME_SIMILAR_THRESHOLD:
                     if unknown_since is None:
                         unknown_since = now
                     elif (now - unknown_since) >= STUCK_STATIC_SECONDS:
+                        if stuck_attempts >= MAX_STUCK_ATTEMPTS:
+                            msg = "Garden task stuck recovery limit reached"
+                            self_task.log_error(f"{msg} ({stuck_attempts}/{MAX_STUCK_ATTEMPTS})")
+                            raise RuntimeError(msg)
                         stuck_attempts += 1
-                        _try_stuck_recovery(self_task, stuck_attempts, llm_vision_getter)
+                        outcome = _try_stuck_recovery(self_task, stuck_attempts, llm_vision_getter)
+                        if outcome == "cloud_disconnect":
+                            if _recover_from_cloud_disconnect():
+                                return
+                            continue
                         unknown_since = time.monotonic()
                 else:
                     unknown_since = None
 
                 self_task.sleep(0.15)
-        self_task.log_info(self_task.tr("Garden task completed; limit reached"), notify=True)
+            self_task.log_info(self_task.tr("Garden task completed; limit reached"), notify=True)
+        finally:
+            if had_priority and orig_priority is not None:
+                self_task.garden_priority_features = orig_priority
+            elif not had_priority and hasattr(self_task, "garden_priority_features"):
+                try:
+                    delattr(self_task, "garden_priority_features")
+                except Exception:
+                    pass
 
     patch_fn(GardenTask, "open_garden_weekly_page", _enhanced_open_garden_weekly_page)
     patch_fn(GardenTask, "_choose_first_blessing", _enhanced_choose_first_blessing)

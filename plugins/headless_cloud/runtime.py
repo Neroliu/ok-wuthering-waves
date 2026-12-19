@@ -646,7 +646,7 @@ class HeadlessRuntime:
         *,
         create_if_missing: bool = False,
     ) -> bool:
-        """Strip ``Check Weekly Garden`` from persisted and live ``DailyTask`` configs."""
+        """Strip any blocklisted options from persisted and live ``DailyTask`` configs."""
         changed = sanitize_daily_task_config_on_disk(
             self.configs_dir,
             create_if_missing=create_if_missing,
@@ -674,7 +674,11 @@ class HeadlessRuntime:
                         cur_map,
                         ensure_key=True,
                     )
-                    if sanitized_live.get(DAILY_TASK_ADDITIONAL_TASKS_KEY) != cur_map.get(DAILY_TASK_ADDITIONAL_TASKS_KEY):
+                    if (
+                        DAILY_TASK_ADDITIONAL_TASKS_KEY in sanitized_live
+                        and sanitized_live.get(DAILY_TASK_ADDITIONAL_TASKS_KEY)
+                        != cur_map.get(DAILY_TASK_ADDITIONAL_TASKS_KEY)
+                    ):
                         try:
                             live_cfg[DAILY_TASK_ADDITIONAL_TASKS_KEY] = sanitized_live[DAILY_TASK_ADDITIONAL_TASKS_KEY]
                             save_fn = getattr(live_cfg, "save_file", None)
@@ -1373,7 +1377,12 @@ class HeadlessRuntime:
                 try:
                     cur_map = dict(live_cfg)
                     sanitized_live = sanitize_task_config_data(DAILY_TASK_CLASS_NAME, cur_map, ensure_key=True)
-                    live_cfg[DAILY_TASK_ADDITIONAL_TASKS_KEY] = sanitized_live[DAILY_TASK_ADDITIONAL_TASKS_KEY]
+                    if (
+                        DAILY_TASK_ADDITIONAL_TASKS_KEY in sanitized_live
+                        and sanitized_live[DAILY_TASK_ADDITIONAL_TASKS_KEY]
+                        != cur_map.get(DAILY_TASK_ADDITIONAL_TASKS_KEY)
+                    ):
+                        live_cfg[DAILY_TASK_ADDITIONAL_TASKS_KEY] = sanitized_live[DAILY_TASK_ADDITIONAL_TASKS_KEY]
                 except Exception:
                     pass
         if hasattr(ok_inst, "exit_event") and ok_inst.exit_event.is_set():

@@ -60,10 +60,12 @@ def sanitize_task_config_data(
     *,
     ensure_key: bool = False,
 ) -> dict[str, Any]:
-    """Strip disabled options (``Check Weekly Garden``) from ``DailyTask`` config dicts."""
+    """Strip any options listed in ``DISABLED_DAILY_ADDITIONAL_OPTIONS`` from ``DailyTask`` config dicts."""
     if not isinstance(config_data, dict):
         return config_data
     cleaned = dict(config_data)
+    if not DISABLED_DAILY_ADDITIONAL_OPTIONS:
+        return cleaned
     if str(class_name or "").strip().lower() == DAILY_TASK_CLASS_NAME.lower():
         if DAILY_TASK_ADDITIONAL_TASKS_KEY in cleaned:
             raw_val = cleaned[DAILY_TASK_ADDITIONAL_TASKS_KEY]
@@ -82,7 +84,10 @@ def sanitize_task_schema_meta(
     config_type: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Strip disabled options from ``DailyTask`` schema options & default_config."""
-    if str(class_name or "").strip().lower() != DAILY_TASK_CLASS_NAME.lower():
+    if (
+        not DISABLED_DAILY_ADDITIONAL_OPTIONS
+        or str(class_name or "").strip().lower() != DAILY_TASK_CLASS_NAME.lower()
+    ):
         return default_config, config_type
     clean_defaults = sanitize_task_config_data(class_name, default_config, ensure_key=False)
     clean_types = dict(config_type) if isinstance(config_type, dict) else {}
@@ -102,10 +107,14 @@ def sanitize_daily_task_config_on_disk(
     *,
     create_if_missing: bool = False,
 ) -> bool:
-    """Ensure ``configs_dir/DailyTask.json`` does not contain ``Check Weekly Garden``.
+    """Ensure ``configs_dir/DailyTask.json`` omits any disabled options when blocklisted.
 
-    Returns True when the file on disk was created or updated.
+    Returns True when the file on disk was created or updated. No-op when
+    ``DISABLED_DAILY_ADDITIONAL_OPTIONS`` is empty so upstream ``DailyTask``
+    defaults apply cleanly without conflict.
     """
+    if not DISABLED_DAILY_ADDITIONAL_OPTIONS:
+        return False
     path = Path(configs_dir) / f"{DAILY_TASK_CLASS_NAME}.json"
     if not path.is_file():
         if not create_if_missing:
