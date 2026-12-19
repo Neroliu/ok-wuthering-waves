@@ -44,13 +44,8 @@ _FALLBACK_ZH: dict[str, str] = {
 
 DAILY_TASK_CLASS_NAME = "DailyTask"
 DAILY_TASK_ADDITIONAL_TASKS_KEY = "Additional Tasks to Run After Daily Task"
-DISABLED_DAILY_ADDITIONAL_OPTIONS = frozenset(
-    {
-        "Check Weekly Garden",
-        "检查每周乐园",
-        "检测每周乐园",
-    }
-)
+# 本地放开 Check Weekly Garden（检查每周乐园），不再强制从 DailyTask 附加任务中剥离
+DISABLED_DAILY_ADDITIONAL_OPTIONS: frozenset[str] = frozenset()
 
 
 def _strip_disabled_daily_options(values: Any) -> list[Any]:

@@ -1036,6 +1036,17 @@ def install_hooks(
         logger.debug("Skipping BaseWWTask.esc_world_confirm hook: %s", e)
         installed["cloud_esc_world_confirm_guard"] = False
 
+    # 15. Enhance GardenTask (weekly garden) in headless cloud mode without touching src/
+    try:
+        from plugins.headless_cloud.garden_enhance import install_garden_task_hook
+
+        installed["cloud_garden_enhance"] = install_garden_task_hook(
+            _patch, llm_vision_getter=llm_vision_getter
+        )
+    except Exception as e:
+        logger.debug("Skipping GardenTask enhance hook: %s", e)
+        installed["cloud_garden_enhance"] = False
+
     _ACTIVE = True
     logger.info("Installed headless cloud runtime hooks: %s", installed)
     return installed
