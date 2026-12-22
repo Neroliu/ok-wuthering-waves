@@ -1235,7 +1235,75 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
     def export_storage_state(self) -> dict[str, Any] | None:
         if self.browser is None:
             return None
-        return self._run_quietly(self.browser.storage_state(), timeout=10.0)
+
+        async def _export() -> dict[str, Any] | None:
+            state = await self.browser.storage_state()
+            if not isinstance(state, dict):
+                return state
+            page = self.page
+            if page is None or page.is_closed():
+                return state
+            try:
+                live_ls = await page.evaluate(
+                    """() => {
+                        const out = { origin: '', items: {} };
+                        try {
+                            out.origin = String(window.location && window.location.origin || '');
+                            const store = window.localStorage;
+                            if (!store) return out;
+                            for (let i = 0; i < store.length; i++) {
+                                const k = store.key(i);
+                                if (k === null) continue;
+                                const v = store.getItem(k);
+                                if (v !== null) out.items[String(k)] = String(v);
+                            }
+                        } catch (e) {}
+                        return out;
+                    }"""
+                )
+            except Exception as err:
+                logger.debug("Reading live page localStorage during export_storage_state failed: %s", err)
+                live_ls = None
+            if isinstance(live_ls, dict):
+                items = live_ls.get("items")
+                origin = str(live_ls.get("origin") or "").strip()
+                if isinstance(items, dict) and items:
+                    merged_ls = (
+                        dict(state.get("local_storage") or {})
+                        if isinstance(state.get("local_storage"), dict)
+                        else {}
+                    )
+                    for k, v in items.items():
+                        merged_ls[str(k)] = str(v)
+                    state["local_storage"] = merged_ls
+                    if origin:
+                        origins = list(state.get("origins") or [])
+                        matched_origin = None
+                        for entry in origins:
+                            if isinstance(entry, dict) and str(entry.get("origin") or "").strip() == origin:
+                                matched_origin = entry
+                                break
+                        if matched_origin is None:
+                            origins.append(
+                                {
+                                    "origin": origin,
+                                    "localStorage": [{"name": str(k), "value": str(v)} for k, v in items.items()],
+                                }
+                            )
+                        else:
+                            by_name: dict[str, str] = {}
+                            for row in matched_origin.get("localStorage") or []:
+                                if isinstance(row, dict) and row.get("name"):
+                                    by_name[str(row["name"])] = str(row.get("value") or "")
+                            for k, v in items.items():
+                                by_name[str(k)] = str(v)
+                            matched_origin["localStorage"] = [
+                                {"name": k, "value": v} for k, v in by_name.items()
+                            ]
+                        state["origins"] = origins
+            return state
+
+        return self._run_quietly(_export(), timeout=10.0)
 
     def evaluate_all_frames(self, script: str, arg: Any = None) -> list[dict[str, Any]]:
         if not self.connected():

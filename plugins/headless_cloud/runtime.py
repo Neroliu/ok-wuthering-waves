@@ -672,6 +672,7 @@ class HeadlessRuntime:
 
         kuro_http = self._create_kuro_http_client(sdk_login_info)
         kuro_http.login()
+        kuro_http.ensure_region_select_model()
 
         quota = kuro_http.get_wallet_info(raise_if_exhausted=False)
         with self.cloud._lock:
@@ -684,8 +685,24 @@ class HeadlessRuntime:
         if quota.get("exhausted") is True:
             raise CloudPlaytimeExhaustedError(CLOUD_NO_PLAYTIME_MESSAGE, cloud_quota=quota)
 
-        nodes = kuro_http.get_node_list()
-        preferred_node = kuro_http.select_preferred_node(nodes)
+        preferred_node: dict[str, Any] | None = None
+        scored_regions: list[dict[str, Any]] = []
+        try:
+            ping_nodes = kuro_http.fetch_welink_ping_nodes()
+            scored_regions = kuro_http.get_region_to_score(ping_nodes)
+        except (CloudLoginRequiredError, ServerMaintenanceError, CloudPlaytimeExhaustedError):
+            raise
+        except Exception as err:
+            logger.debug("GetRegionToScore failed; falling back to NodeList: %s", err)
+        if not scored_regions:
+            try:
+                nodes = kuro_http.get_node_list()
+                preferred_node = kuro_http.select_preferred_node(nodes)
+            except (CloudLoginRequiredError, ServerMaintenanceError, CloudPlaytimeExhaustedError):
+                raise
+            except Exception as err:
+                logger.debug("NodeList fallback failed (continuing with WeLink defaults): %s", err)
+
         res = cloud_cfg.get("resolution") or (1920, 1080)
         width, height = int(res[0]), int(res[1])
         queue_timeout = float(cloud_cfg.get("queue_timeout", 3600))

@@ -59,19 +59,49 @@ from plugins.headless_cloud.kuro_cloud import (
 logger = logging.getLogger("headless_cloud.native")
 
 DEFAULT_KURO_CLOUD_API_BASE = "https://cloud-game-sh.aki-game.com"
+DEFAULT_KURO_APP_VERSION = "3.4.0"
+DEFAULT_KURO_PLATFORM = "web-pc"
 DEFAULT_WELINK_SIGNALING_URL = "wss://webrtc-signaling.vlinkcloud.cn/ws-proxy"
+DEFAULT_WELINK_TENANT_KEY = "1853717215719854081"
+DEFAULT_WELINK_GAME_ID = "1853717365355843585600007"
+DEFAULT_WELINK_ISP_URL = "https://paas-sdk.vlinkcloud.cn"
+DEFAULT_WELINK_PING_CONFIG_URL = (
+    "https://paas-sdk-config.vlinkcloud.cn/ping/4120124b338103132c4ac2f6b19e8e52.html"
+)
+DEFAULT_WELINK_CLIENT_VER = "5.15.2.260605093408-wlweb-release"
+DEFAULT_WELINK_CODEC_H264 = 18
+DEFAULT_WELINK_FALLBACK_NODE_IDS: tuple[str, ...] = ("2001010", "2001021", "2001027")
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 PROVIDER_TYPE_WELINK = 1
+PROVIDER_TYPE_HUOSHAN = 2
 PROVIDER_TYPE_TENCENT_GAMEMATRIX = 3
 PROVIDER_NAMES: dict[int, str] = {
     1: "WeLink",
-    2: "Vendor-2",
+    2: "Huoshan",
     3: "Tencent GameMatrix",
 }
+
+KURO_CODE_SUCCESS = 0
+KURO_CODE_QUEUING = 1712
+KURO_MAINTENANCE_CODES = frozenset({304, 305})
+KURO_AUTH_ERROR_CODES = frozenset({315, 317, 319, 320, 401, 403, 10001, 10002, 20001})
+
+PAY_TYPE_FREE = 1
+PAY_TYPE_PAY = 2
+PAY_TYPE_CARD = 3
+PAY_TYPE_EXPERIENCE = 4
+
+REGION_SELECT_MODEL_DEFAULT = 0
+REGION_SELECT_MODEL_LOW_DELAY = 1
+REGION_SELECT_MODEL_FAST_ENTER = 2
+
+_LEVELDB_TABLE_MAGIC = b"\x57\xfb\x80\x8b\x24\x75\x47\xdb"
+_SNAPPY_MAX_UNCOMPRESSED_BYTES = 16 * 1024 * 1024
+_DID_VALUE_RE = re.compile(r"^[0-9a-fA-F-]{16,64}$")
 
 CGMF_MAGIC = b"CGMF"
 CGMF_HEADER_SIZE = 20
@@ -482,21 +512,307 @@ def _normalize_sdk_login_info(raw: Any) -> dict[str, Any] | None:
     return out
 
 
+def _snappy_decompress(src: bytes, *, max_len: int = _SNAPPY_MAX_UNCOMPRESSED_BYTES) -> bytes | None:
+    """Minimal stdlib Snappy block decompressor for reading Chromium LevelDB ``.ldb`` data blocks."""
+    n = len(src)
+    if n == 0:
+        return None
+    pos = 0
+    uncompressed_len = 0
+    shift = 0
+    while pos < n and shift < 35:
+        b = src[pos]
+        pos += 1
+        uncompressed_len |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+        shift += 7
+    else:
+        return None
+    if uncompressed_len <= 0 or uncompressed_len > max_len:
+        return None
+
+    out = bytearray()
+    while pos < n and len(out) < uncompressed_len:
+        tag = src[pos]
+        pos += 1
+        tag_type = tag & 0x03
+        if tag_type == 0:
+            lit_len = (tag >> 2) + 1
+            if lit_len > 60:
+                extra = lit_len - 60
+                if pos + extra > n:
+                    return None
+                lit_len = int.from_bytes(src[pos : pos + extra], "little") + 1
+                pos += extra
+            if pos + lit_len > n or len(out) + lit_len > uncompressed_len:
+                return None
+            out.extend(src[pos : pos + lit_len])
+            pos += lit_len
+        else:
+            if tag_type == 1:
+                length = ((tag >> 2) & 0x07) + 4
+                if pos >= n:
+                    return None
+                offset = ((tag & 0xE0) << 3) | src[pos]
+                pos += 1
+            elif tag_type == 2:
+                length = (tag >> 2) + 1
+                if pos + 2 > n:
+                    return None
+                offset = src[pos] | (src[pos + 1] << 8)
+                pos += 2
+            else:
+                length = (tag >> 2) + 1
+                if pos + 4 > n:
+                    return None
+                offset = int.from_bytes(src[pos : pos + 4], "little")
+                pos += 4
+            if offset <= 0 or offset > len(out) or len(out) + length > uncompressed_len:
+                return None
+            if offset >= length:
+                start = len(out) - offset
+                out.extend(out[start : start + length])
+            else:
+                for _ in range(length):
+                    out.append(out[-offset])
+    return bytes(out) if len(out) == uncompressed_len else None
+
+
+def _decode_leveldb_sstable_blocks(blob: bytes) -> list[bytes]:
+    """Extract and decompress LevelDB SSTable data blocks (for Chromium ``.ldb`` files)."""
+    if len(blob) < 48 or blob[-8:] != _LEVELDB_TABLE_MAGIC:
+        return []
+    blocks: list[bytes] = []
+    footer = blob[-48:-8]
+
+    def _read_varint(buf: bytes, idx: int) -> tuple[int, int] | None:
+        val = 0
+        shift = 0
+        while idx < len(buf) and shift < 64:
+            b = buf[idx]
+            idx += 1
+            val |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return val, idx
+            shift += 7
+        return None
+
+    def _read_handle(buf: bytes, idx: int) -> tuple[int, int, int] | None:
+        r1 = _read_varint(buf, idx)
+        if r1 is None:
+            return None
+        off, idx = r1
+        r2 = _read_varint(buf, idx)
+        if r2 is None:
+            return None
+        sz, idx = r2
+        return off, sz, idx
+
+    def _read_block(off: int, sz: int) -> bytes | None:
+        if off < 0 or sz <= 0 or off + sz + 5 > len(blob):
+            return None
+        raw = blob[off : off + sz]
+        comp_type = blob[off + sz]
+        if comp_type == 0:
+            return raw
+        if comp_type == 1:
+            return _snappy_decompress(raw)
+        return None
+
+    meta_h = _read_handle(footer, 0)
+    if meta_h is None:
+        return blocks
+    idx_h = _read_handle(footer, meta_h[2])
+    if idx_h is None:
+        return blocks
+    index_block = _read_block(idx_h[0], idx_h[1])
+    if not index_block or len(index_block) < 4:
+        return blocks
+
+    num_restarts = struct.unpack_from("<I", index_block, len(index_block) - 4)[0]
+    entries_end = len(index_block) - 4 - num_restarts * 4
+    if entries_end <= 0:
+        return blocks
+
+    pos = 0
+    while pos < entries_end and len(blocks) < 256:
+        r_shared = _read_varint(index_block, pos)
+        if r_shared is None:
+            break
+        _, pos = r_shared
+        r_non_shared = _read_varint(index_block, pos)
+        if r_non_shared is None:
+            break
+        non_shared, pos = r_non_shared
+        r_val_len = _read_varint(index_block, pos)
+        if r_val_len is None:
+            break
+        val_len, pos = r_val_len
+        pos += non_shared
+        if pos + val_len > entries_end:
+            break
+        val_slice = index_block[pos : pos + val_len]
+        pos += val_len
+        bh = _read_handle(val_slice, 0)
+        if bh is None:
+            continue
+        data_block = _read_block(bh[0], bh[1])
+        if data_block:
+            blocks.append(data_block)
+    return blocks
+
+
+def _extract_json_object_at(text: str, open_brace_idx: int) -> str | None:
+    """Extract a balanced JSON object starting at ``open_brace_idx`` (handling escaped strings)."""
+    if open_brace_idx < 0 or open_brace_idx >= len(text) or text[open_brace_idx] != "{":
+        return None
+    depth = 0
+    in_str = False
+    escaped = False
+    limit = min(len(text), open_brace_idx + 16384)
+    for idx in range(open_brace_idx, limit):
+        ch = text[idx]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[open_brace_idx : idx + 1]
+    return None
+
+
+def _extract_sdk_login_info_from_text(text: str) -> dict[str, Any] | None:
+    """Scan decoded text (from UTF-8 or UTF-16LE LevelDB payload) for ``sdkLoginInfo`` JSON."""
+    if not text or '"sdkLoginInfo"' not in text:
+        return None
+    key_pattern = re.compile(r'"sdkLoginInfo"\s*:\s*\{')
+    matches = list(key_pattern.finditer(text))
+    for m in reversed(matches):
+        brace_pos = text.find("{", m.start())
+        obj_str = _extract_json_object_at(text, brace_pos)
+        if not obj_str:
+            continue
+        try:
+            parsed = json.loads(obj_str)
+        except Exception:
+            continue
+        info = _normalize_sdk_login_info(parsed)
+        if info is not None:
+            return info
+    return None
+
+
+def _extract_did_from_bytes(raw: bytes) -> str:
+    """Extract persisted ``useMcCloudGameDid`` UUID from Chromium LevelDB bytes (ASCII or UTF-16LE)."""
+    if not raw:
+        return ""
+    m_ascii = re.search(rb"useMcCloudGameDid[^0-9a-fA-F]{1,8}([0-9a-fA-F-]{16,64})", raw)
+    if m_ascii:
+        cand = m_ascii.group(1).decode("ascii", errors="ignore").strip()
+        if _DID_VALUE_RE.match(cand):
+            return cand
+    marker_ascii = b"useMcCloudGameDid"
+    pos = raw.rfind(marker_ascii)
+    if pos >= 0:
+        tail = raw[pos + len(marker_ascii) : pos + len(marker_ascii) + 160]
+        # Chromium stores UTF-16LE values after a 0x00 prefix byte
+        nul_idx = tail.find(b"\x00")
+        if nul_idx >= 0 and nul_idx + 3 < len(tail):
+            sub = tail[nul_idx + 1 :]
+            sub = sub[: len(sub) - (len(sub) % 2)]
+            dec = sub.decode("utf-16le", errors="ignore")
+            m_u = re.match(r"([0-9a-fA-F-]{16,64})", dec)
+            if m_u and _DID_VALUE_RE.match(m_u.group(1)):
+                return m_u.group(1)
+    return ""
+
+
+def _extract_sdk_login_info_from_bytes(raw: bytes) -> dict[str, Any] | None:
+    """Extract ``sdkLoginInfo`` from raw LevelDB bytes, supporting both ASCII/UTF-8 and UTF-16LE."""
+    if not raw:
+        return None
+    marker_u8 = b'"sdkLoginInfo"'
+    marker_u16 = '"sdkLoginInfo"'.encode("utf-16le")
+
+    def _try_u8() -> dict[str, Any] | None:
+        if marker_u8 not in raw:
+            return None
+        return _extract_sdk_login_info_from_text(raw.decode("utf-8", errors="ignore"))
+
+    def _try_u16() -> dict[str, Any] | None:
+        search_end = len(raw)
+        while search_end > 0:
+            idx = raw.rfind(marker_u16, 0, search_end)
+            if idx < 0:
+                break
+            chunk = raw[idx : min(len(raw), idx + 16384)]
+            chunk = chunk[: len(chunk) - (len(chunk) % 2)]
+            info = _extract_sdk_login_info_from_text(chunk.decode("utf-16le", errors="ignore"))
+            if info is not None:
+                return info
+            search_end = idx
+        return None
+
+    pos_u8 = raw.rfind(marker_u8)
+    pos_u16 = raw.rfind(marker_u16)
+    if pos_u16 > pos_u8:
+        return _try_u16() or _try_u8()
+    return _try_u8() or _try_u16()
+
+
 def _extract_sdk_login_info_from_storage_state(state: Any) -> dict[str, Any] | None:
     if not isinstance(state, dict):
         return None
     direct = _normalize_sdk_login_info(state)
     if direct is not None:
         return direct
+
+    found_did = ""
+    found_info: dict[str, Any] | None = None
+
+    # Check merged live localStorage map (written by CDP-aware export_storage_state)
+    top_ls = state.get("local_storage")
+    if isinstance(top_ls, dict):
+        raw_did = str(top_ls.get("useMcCloudGameDid") or "").strip()
+        if raw_did and _DID_VALUE_RE.match(raw_did):
+            found_did = raw_did
+        raw_store = top_ls.get("useMcCloudGameAppStore")
+        if isinstance(raw_store, str) and raw_store.strip():
+            try:
+                parsed = json.loads(raw_store)
+                info = _normalize_sdk_login_info(parsed)
+                if info is not None:
+                    found_info = info
+            except Exception:
+                pass
+
+    # Check Playwright origins[*].localStorage
     for origin in state.get("origins") or []:
         if not isinstance(origin, dict):
             continue
         for item in origin.get("localStorage") or []:
             if not isinstance(item, dict):
                 continue
-            if str(item.get("name") or "") != "useMcCloudGameAppStore":
-                continue
+            name = str(item.get("name") or "")
             raw_val = item.get("value")
+            if name == "useMcCloudGameDid" and isinstance(raw_val, str) and not found_did:
+                cand = raw_val.strip()
+                if _DID_VALUE_RE.match(cand):
+                    found_did = cand
+                continue
+            if name != "useMcCloudGameAppStore" or found_info is not None:
+                continue
             if not isinstance(raw_val, str) or not raw_val.strip():
                 continue
             try:
@@ -505,35 +821,57 @@ def _extract_sdk_login_info_from_storage_state(state: Any) -> dict[str, Any] | N
                 continue
             info = _normalize_sdk_login_info(parsed)
             if info is not None:
-                return info
+                found_info = info
+
+    if found_info is not None:
+        if found_did and not found_info.get("device_id"):
+            found_info["device_id"] = found_did
+        return found_info
     return None
 
 
 def _scan_leveldb_for_sdk_login_info(profile_dir: Path) -> dict[str, Any] | None:
-    leveldb_dir = profile_dir / "Default" / "Local Storage" / "leveldb"
-    if not leveldb_dir.is_dir():
+    leveldb_dirs = (
+        profile_dir / "Default" / "Local Storage" / "leveldb",
+        profile_dir / "Local Storage" / "leveldb",
+    )
+    leveldb_dir = next((d for d in leveldb_dirs if d.is_dir()), None)
+    if leveldb_dir is None:
         return None
     candidates = sorted(
         (p for p in leveldb_dir.iterdir() if p.is_file() and p.suffix.lower() in (".log", ".ldb")),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    pattern = re.compile(rb'"sdkLoginInfo"\s*:\s*\{[^{}]{10,4096}\}')
-    for path in candidates[:12]:
+    found_info: dict[str, Any] | None = None
+    found_did = ""
+    for path in candidates[:16]:
         try:
             raw = path.read_bytes()
         except OSError:
             continue
-        matches = list(pattern.finditer(raw))
-        for m in reversed(matches):
-            snippet = b"{" + m.group(0) + b"}"
-            try:
-                parsed = json.loads(snippet.decode("utf-8", errors="ignore"))
-            except Exception:
-                continue
-            info = _normalize_sdk_login_info(parsed)
-            if info is not None:
-                return info
+        blobs: list[bytes] = []
+        if path.suffix.lower() == ".ldb":
+            blocks = _decode_leveldb_sstable_blocks(raw)
+            if blocks:
+                blobs.extend(reversed(blocks))
+            else:
+                blobs.append(raw)
+        else:
+            blobs.append(raw)
+        for blk in blobs:
+            if not found_did:
+                found_did = _extract_did_from_bytes(blk)
+            if found_info is None:
+                found_info = _extract_sdk_login_info_from_bytes(blk)
+            if found_info is not None and found_did:
+                break
+        if found_info is not None and found_did:
+            break
+    if found_info is not None:
+        if found_did and not found_info.get("device_id"):
+            found_info["device_id"] = found_did
+        return found_info
     return None
 
 
@@ -607,13 +945,121 @@ def _seconds_to_minutes(sec: int | None) -> int | None:
     return 0 if sec == 0 else (sec + 59) // 60
 
 
+def _card_info_is_valid(card_obj: Any) -> tuple[bool, int, int, int, int]:
+    """Check Kuro ``timeCardInfo`` / ``experienceCardInfo`` ``{day, hour, minute, second}``."""
+    if not isinstance(card_obj, dict):
+        return False, 0, 0, 0, 0
+    day = _to_nonneg_int(card_obj.get("day")) or 0
+    hour = _to_nonneg_int(card_obj.get("hour")) or 0
+    minute = _to_nonneg_int(card_obj.get("minute")) or 0
+    second = _to_nonneg_int(card_obj.get("second")) or 0
+    return (day > 0 or hour > 0 or minute > 0 or second > 0), day, hour, minute, second
+
+
 def parse_kuro_wallet_quota(wallet_data: dict[str, Any] | None) -> dict[str, Any]:
-    """Parse Kuro Cloud ``/Message/WalletInfo`` payload into the unified ``cloud_quota`` schema."""
+    """Parse Kuro Cloud ``/Message/WalletInfo`` payload into the unified ``cloud_quota`` schema.
+
+    Supports both live Kuro Cloud v3.4.0 nested schema (``freeTimeInfo.leftSeconds``,
+    ``payTimeInfo.leftSeconds``, ``timeCardInfo.{day,hour,minute,second}``,
+    ``experienceCardInfo.{day,hour,minute,second}``, ``coin``) and legacy flat payloads.
+    """
     quota = default_cloud_quota(supported=True)
     if not isinstance(wallet_data, dict) or not wallet_data:
         return quota
 
-    # Flatten common nested sub-objects (e.g. walletInfo / cardInfo / passInfo / timeInfo)
+    # ── 1. Live Kuro Cloud v3.4.0 nested WalletInfo schema ──
+    has_live_nested = any(
+        isinstance(wallet_data.get(k), dict)
+        for k in ("freeTimeInfo", "payTimeInfo", "timeCardInfo", "experienceCardInfo")
+    )
+    if has_live_nested:
+        has_pass = False
+        pass_name = ""
+        pass_days_left: int | None = None
+        pass_expire_text = ""
+
+        exp_ok, exp_d, exp_h, exp_m, exp_s = _card_info_is_valid(wallet_data.get("experienceCardInfo"))
+        card_ok, card_d, card_h, card_m, card_s = _card_info_is_valid(wallet_data.get("timeCardInfo"))
+        if exp_ok:
+            has_pass = True
+            pass_name = "体验卡"
+            pass_days_left = exp_d
+            if exp_d > 0:
+                pass_expire_text = f"剩余{exp_d}天{exp_h}小时" if exp_h > 0 else f"剩余{exp_d}天"
+            elif exp_h > 0:
+                pass_expire_text = f"剩余{exp_h}小时"
+            else:
+                pass_expire_text = "剩余<1小时"
+        elif card_ok:
+            has_pass = True
+            pass_name = "畅玩卡"
+            pass_days_left = card_d
+            if card_d > 0:
+                pass_expire_text = f"剩余{card_d}天"
+            else:
+                pass_expire_text = "剩余<1天"
+
+        free_min: int | None = None
+        free_info = wallet_data.get("freeTimeInfo")
+        if isinstance(free_info, dict) and "leftSeconds" in free_info:
+            raw_free_sec = free_info.get("leftSeconds")
+            free_sec = _to_nonneg_int(raw_free_sec)
+            free_min = _seconds_to_minutes(free_sec) if free_sec is not None else 0
+
+        paid_min: int | None = None
+        pay_debt = False
+        pay_info = wallet_data.get("payTimeInfo")
+        if isinstance(pay_info, dict) and "leftSeconds" in pay_info:
+            raw_pay_sec = pay_info.get("leftSeconds")
+            try:
+                pay_sec_num = float(raw_pay_sec) if raw_pay_sec is not None and not isinstance(raw_pay_sec, bool) else 0.0
+            except (TypeError, ValueError):
+                pay_sec_num = 0.0
+            if pay_sec_num < 0:
+                pay_debt = True
+                paid_min = 0
+            else:
+                paid_min = _seconds_to_minutes(int(round(pay_sec_num)))
+
+        rem_min: int | None = None
+        if free_min is not None or paid_min is not None:
+            rem_min = (free_min or 0) + (paid_min or 0)
+
+        can_play = (not pay_debt) and (has_pass or (rem_min is not None and rem_min > 0))
+        exhausted = (not has_pass) and (pay_debt or (rem_min is not None and rem_min == 0))
+
+        parts: list[str] = []
+        if has_pass:
+            parts.append(f"{pass_name or '畅玩卡'}({pass_expire_text or '生效中'})")
+        else:
+            parts.append("无畅玩卡")
+        if rem_min is not None:
+            parts.append(f"剩余{_format_minutes_cn(rem_min)}")
+        if free_min is not None:
+            parts.append(f"免费{_format_minutes_cn(free_min)}")
+        if paid_min is not None:
+            parts.append(f"库洛币/付费{_format_minutes_cn(paid_min)}")
+
+        quota.update(
+            {
+                "supported": True,
+                "checked": True,
+                "has_pass": has_pass,
+                "pass_name": pass_name,
+                "pass_days_left": pass_days_left,
+                "pass_expire_text": pass_expire_text,
+                "remaining_minutes": rem_min,
+                "free_minutes": free_min,
+                "paid_minutes": paid_min,
+                "remaining_text": _format_minutes_cn(rem_min) if rem_min is not None else "",
+                "can_play": can_play,
+                "exhausted": exhausted,
+                "raw_summary": " | ".join(parts),
+            }
+        )
+        return quota
+
+    # ── 2. Fallback for flat / legacy WalletInfo payloads ──
     flat: dict[str, Any] = {}
     for k, v in wallet_data.items():
         flat[str(k)] = v
@@ -632,22 +1078,22 @@ def parse_kuro_wallet_quota(wallet_data: dict[str, Any] | None) -> dict[str, Any
                 return lower_map[low]
         return None
 
-    has_pass: bool | None = None
+    has_pass_opt: bool | None = None
     pass_name = str(_pick("passName", "cardName", "vipName", "playCardName") or "")
-    pass_days_left: int | None = None
+    pass_days_left = None
     pass_expire_text = ""
 
     raw_has_pass = _pick("hasPass", "has_pass", "isPass", "isUnlimited", "passActive", "hasPlayCard", "hasCard", "vip")
     if isinstance(raw_has_pass, bool):
-        has_pass = raw_has_pass
+        has_pass_opt = raw_has_pass
     elif isinstance(raw_has_pass, (int, float)) and raw_has_pass in (0, 1):
-        has_pass = bool(raw_has_pass)
+        has_pass_opt = bool(raw_has_pass)
 
     raw_days = _to_nonneg_int(_pick("passDaysLeft", "pass_days_left", "cardRemainDays", "remainDays", "daysLeft"))
     if raw_days is not None:
         pass_days_left = raw_days
-        if has_pass is None:
-            has_pass = raw_days > 0
+        if has_pass_opt is None:
+            has_pass_opt = raw_days > 0
         if raw_days > 0:
             pass_expire_text = f"剩余{raw_days}天"
 
@@ -667,18 +1113,18 @@ def parse_kuro_wallet_quota(wallet_data: dict[str, Any] | None) -> dict[str, Any
         if exp_ts is not None:
             now_ts = time.time()
             if exp_ts > now_ts:
-                has_pass = True
+                has_pass_opt = True
                 days = max(0, int((exp_ts - now_ts + 86399) // 86400))
                 if pass_days_left is None:
                     pass_days_left = days
                 dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc).date()
                 pass_expire_text = pass_expire_text or f"有效期至{dt.isoformat()}"
-            elif has_pass is None:
-                has_pass = False
+            elif has_pass_opt is None:
+                has_pass_opt = False
                 pass_days_left = 0
                 pass_expire_text = pass_expire_text or "已过期"
 
-    if has_pass and not pass_name:
+    if has_pass_opt and not pass_name:
         pass_name = "畅玩卡"
 
     # Extract free / paid / total playtime (respecting explicit *Seconds vs *Minutes fields)
@@ -697,7 +1143,7 @@ def parse_kuro_wallet_quota(wallet_data: dict[str, Any] | None) -> dict[str, Any
         free_min = _seconds_to_minutes(v) if (v is not None and unit_is_seconds) else v
     if paid_min is None:
         v = _to_nonneg_int(
-            _pick("paidMinutes", "paid_minutes", "paidTime", "coinTime", "coinMinutes", "buyTime", "kuroCoinTime", "kuroCoin", "coin")
+            _pick("paidMinutes", "paid_minutes", "paidTime", "coinTime", "coinMinutes", "buyTime", "kuroCoinTime")
         )
         paid_min = _seconds_to_minutes(v) if (v is not None and unit_is_seconds) else v
     if rem_min is None:
@@ -707,27 +1153,26 @@ def parse_kuro_wallet_quota(wallet_data: dict[str, Any] | None) -> dict[str, Any
     if rem_min is None and (free_min is not None or paid_min is not None):
         rem_min = (free_min or 0) + (paid_min or 0)
 
-    checked = any(v is not None for v in (has_pass, rem_min, free_min, paid_min))
+    checked = any(v is not None for v in (has_pass_opt, rem_min, free_min, paid_min))
     if not checked:
         return quota
 
-    if has_pass is None and (rem_min is not None or free_min is not None or paid_min is not None):
-        # WalletInfo returned explicit playtime numbers without any active pass fields
-        has_pass = False
+    if has_pass_opt is None and (rem_min is not None or free_min is not None or paid_min is not None):
+        has_pass_opt = False
 
-    can_play: bool | None = None
+    can_play_opt: bool | None = None
     exhausted = False
-    if has_pass is True:
-        can_play = True
+    if has_pass_opt is True:
+        can_play_opt = True
         exhausted = False
     elif rem_min is not None:
-        can_play = rem_min > 0
-        exhausted = (has_pass is False) and (rem_min == 0)
+        can_play_opt = rem_min > 0
+        exhausted = (has_pass_opt is False) and (rem_min == 0)
 
-    parts: list[str] = []
-    if has_pass is True:
+    parts = []
+    if has_pass_opt is True:
         parts.append(f"{pass_name or '畅玩卡'}({pass_expire_text or '生效中'})")
-    elif has_pass is False:
+    elif has_pass_opt is False:
         parts.append("无畅玩卡")
     if rem_min is not None:
         parts.append(f"剩余{_format_minutes_cn(rem_min)}")
@@ -740,7 +1185,7 @@ def parse_kuro_wallet_quota(wallet_data: dict[str, Any] | None) -> dict[str, Any
         {
             "supported": True,
             "checked": True,
-            "has_pass": has_pass,
+            "has_pass": has_pass_opt,
             "pass_name": pass_name,
             "pass_days_left": pass_days_left,
             "pass_expire_text": pass_expire_text,
@@ -748,7 +1193,7 @@ def parse_kuro_wallet_quota(wallet_data: dict[str, Any] | None) -> dict[str, Any
             "free_minutes": free_min,
             "paid_minutes": paid_min,
             "remaining_text": _format_minutes_cn(rem_min) if rem_min is not None else "",
-            "can_play": can_play,
+            "can_play": can_play_opt,
             "exhausted": exhausted,
             "raw_summary": " | ".join(parts),
         }
@@ -769,6 +1214,7 @@ class KuroCloudHttpClient:
         base_url: str = DEFAULT_KURO_CLOUD_API_BASE,
         timeout: float = 15.0,
         trace_id: str | None = None,
+        device_id: str | None = None,
         http_request: Callable[..., tuple[int, dict[str, str], bytes]] | None = None,
     ):
         norm = _normalize_sdk_login_info(sdk_login_info)
@@ -778,25 +1224,33 @@ class KuroCloudHttpClient:
         self.cuid: str = norm["cuid"]
         self.sdk_token: str = norm["token"]
         self.username: str = norm["username"]
-        self.cloud_token: str = norm["token"]
+        self.cloud_token: str = ""
+        self.unique_id: str = ""
+        self.region_select_model: int | None = None
         self.base_url: str = base_url.rstrip("/")
         self.timeout: float = float(timeout)
-        self.trace_id: str = (trace_id or uuid.uuid4().hex).strip()
+        persisted_did = str(norm.get("device_id") or "").strip()
+        self.device_id: str = (device_id or persisted_did or trace_id or str(uuid.uuid4())).strip()
+        self.trace_id: str = (trace_id or self.device_id).strip()
         self._http_request = http_request or _http_request
+        self._uses_default_http = http_request is None
         self.last_wallet_raw: dict[str, Any] = {}
         self.cloud_quota: dict[str, Any] = default_cloud_quota()
         self.last_queue_params: dict[str, Any] = {}
+        self.last_ping_results: list[dict[str, Any]] = []
+        self.last_scored_regions: list[dict[str, Any]] = []
 
-    def _build_headers(self, *, has_body: bool = False) -> dict[str, str]:
+    def _build_headers(self, *, has_body: bool = False, include_token: bool = True) -> dict[str, str]:
         headers = {
             "x-b3-traceid": self.trace_id,
             "x-os": "web",
-            "x-token": self.cloud_token,
             "Accept": "application/json",
             "Origin": "https://mc.kurogames.com",
             "Referer": "https://mc.kurogames.com/",
             "User-Agent": DEFAULT_USER_AGENT,
         }
+        if include_token and self.cloud_token:
+            headers["x-token"] = self.cloud_token
         if has_body:
             headers["Content-Type"] = "application/json"
         return headers
@@ -807,7 +1261,9 @@ class KuroCloudHttpClient:
         path: str,
         *,
         query: dict[str, Any] | None = None,
-        body: dict[str, Any] | None = None,
+        body: Any = None,
+        allow_codes: tuple[int, ...] = (),
+        include_token: bool = True,
     ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         if query:
@@ -819,7 +1275,7 @@ class KuroCloudHttpClient:
         status, _resp_headers, raw = self._http_request(
             method,
             url,
-            headers=self._build_headers(has_body=raw_body is not None),
+            headers=self._build_headers(has_body=raw_body is not None, include_token=include_token),
             body=raw_body,
             timeout=self.timeout,
         )
@@ -843,22 +1299,36 @@ class KuroCloudHttpClient:
             self._raise_for_api_error(path, parsed.get("code", status), msg)
 
         code = parsed.get("code")
-        if code is not None and code not in (0, 200, "0", "200"):
-            msg = str(parsed.get("msg") or parsed.get("message") or f"code={code}")
-            self._raise_for_api_error(path, code, msg)
+        if code is not None:
+            try:
+                code_int: int | None = int(code)
+            except (TypeError, ValueError):
+                code_int = None
+            allowed_ints = {KURO_CODE_SUCCESS, 200, *allow_codes}
+            if code_int not in allowed_ints:
+                msg = str(parsed.get("msg") or parsed.get("message") or f"code={code}")
+                self._raise_for_api_error(path, code, msg)
 
         return parsed
 
     @staticmethod
     def _raise_for_api_error(path: str, code: Any, message: str) -> None:
+        try:
+            code_int: int | None = int(code)
+        except (TypeError, ValueError):
+            code_int = None
+        if code_int in KURO_MAINTENANCE_CODES:
+            raise ServerMaintenanceError(f"云·鸣潮服务器维护中 ({path}, code={code})", detail=message)
         lowered = message.lower()
         for kw in DEFAULT_MAINTENANCE_KEYWORDS:
             if kw.lower() in lowered or kw in message:
                 raise ServerMaintenanceError(f"云·鸣潮服务器维护中 ({path})", detail=message)
         if any(kw in lowered or kw in message for kw in _NO_PLAYTIME_KEYWORDS):
             raise CloudPlaytimeExhaustedError(CLOUD_NO_PLAYTIME_MESSAGE)
-        if str(code) in ("401", "403", "10001", "10002", "20001") or any(
-            kw in lowered or kw in message for kw in _AUTH_ERROR_KEYWORDS
+        if (
+            code_int in KURO_AUTH_ERROR_CODES
+            or (code_int is not None and 300 <= code_int <= 399)
+            or any(kw in lowered or kw in message for kw in _AUTH_ERROR_KEYWORDS)
         ):
             raise CloudLoginRequiredError(f"云·鸣潮登录态已过期或无效 ({path}, code={code}): {message}")
         raise NativeStreamError(f"Kuro Cloud API {path} 失败 (code={code}): {message}")
@@ -866,11 +1336,15 @@ class KuroCloudHttpClient:
     def login(self) -> dict[str, Any]:
         """Authenticate against ``POST /Login/Login`` using persisted ``sdkLoginInfo``."""
         payload = {
-            "cuid": self.cuid,
+            "loginType": 1,
+            "userId": self.cuid,
+            "userName": self.username,
             "token": self.sdk_token,
-            "username": self.username,
+            "deviceId": self.device_id,
+            "platform": DEFAULT_KURO_PLATFORM,
+            "appVersion": DEFAULT_KURO_APP_VERSION,
         }
-        resp = self._request_json("POST", "/Login/Login", body=payload)
+        resp = self._request_json("POST", "/Login/Login", body=payload, include_token=False)
         data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
         for key in ("token", "xToken", "accessToken", "sessionToken"):
             val = data.get(key)
@@ -879,7 +1353,38 @@ class KuroCloudHttpClient:
                 break
         if isinstance(data.get("username"), str) and data["username"].strip():
             self.username = data["username"].strip()
+        elif isinstance(data.get("userName"), str) and data["userName"].strip():
+            self.username = data["userName"].strip()
+        if data.get("uniqueId") is not None:
+            self.unique_id = str(data.get("uniqueId") or "").strip()
+        if data.get("regionSelectModel") is not None:
+            try:
+                self.region_select_model = int(data["regionSelectModel"])
+            except (TypeError, ValueError):
+                pass
+        if isinstance(data.get("walletData"), dict):
+            self.last_wallet_raw = dict(data["walletData"])
+            self.cloud_quota = parse_kuro_wallet_quota(data["walletData"])
         return dict(data)
+
+    def ensure_region_select_model(self, select_model: int = REGION_SELECT_MODEL_FAST_ENTER) -> bool:
+        """Set ``regionSelectModel`` (``2=FastEnter``) when Kuro account is still at ``0=Default``."""
+        if self.region_select_model in (REGION_SELECT_MODEL_LOW_DELAY, REGION_SELECT_MODEL_FAST_ENTER):
+            return True
+        if self.region_select_model is None:
+            return True
+        try:
+            self._request_json(
+                "POST",
+                "/GamePlay/CommonQueueSetRegionSelectModel",
+                query={"selectModel": int(select_model)},
+                body=None,
+            )
+            self.region_select_model = int(select_model)
+            return True
+        except Exception as err:
+            logger.debug("CommonQueueSetRegionSelectModel(%s) failed (ignored): %s", select_model, err)
+            return False
 
     def get_wallet_info(self, *, raise_if_exhausted: bool = False) -> dict[str, Any]:
         """Fetch ``GET /Message/WalletInfo`` and return the unified ``cloud_quota`` dict."""
@@ -904,6 +1409,135 @@ class KuroCloudHttpClient:
                 if isinstance(val, list):
                     return [dict(item) for item in val if isinstance(item, dict)]
         return []
+
+    @staticmethod
+    def _measure_tcp_delay_ms(host: str, port: int, timeout: float = 0.8) -> int:
+        started = time.monotonic()
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                pass
+            return max(1, int(round((time.monotonic() - started) * 1000.0)))
+        except OSError:
+            return 80
+
+    def fetch_welink_ping_nodes(
+        self,
+        *,
+        ping_config_url: str = DEFAULT_WELINK_PING_CONFIG_URL,
+        measure_tcp: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch WeLink H5 ping node list and return ``[{"nodeId": ..., "delay": ...}, ...]``."""
+        do_tcp = self._uses_default_http if measure_tcp is None else bool(measure_tcp)
+        nodes_by_id: dict[str, tuple[str, int]] = {}
+        try:
+            status, _headers, raw = self._http_request(
+                "GET",
+                ping_config_url,
+                headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"},
+                timeout=min(self.timeout, 5.0),
+            )
+            if status == 200 and raw:
+                cfg = json.loads(raw.decode("utf-8", errors="replace"))
+                for line in (cfg.get("lines") if isinstance(cfg, dict) else None) or []:
+                    if not isinstance(line, dict):
+                        continue
+                    if line.get("status") not in (None, 1, "1", True):
+                        continue
+                    nid = str(line.get("nodeId") or "").strip()
+                    if not nid or nid in nodes_by_id:
+                        continue
+                    addr = str(line.get("lineH5Addr") or "").strip()
+                    port = _to_nonneg_int(line.get("lineH5Port")) or 443
+                    nodes_by_id[nid] = (addr, port)
+        except Exception as err:
+            logger.debug("Fetching WeLink ping config failed (%s); using fallback nodes: %s", ping_config_url, err)
+
+        if not nodes_by_id:
+            for nid in DEFAULT_WELINK_FALLBACK_NODE_IDS:
+                nodes_by_id[nid] = ("", 443)
+
+        delays: list[dict[str, Any]] = []
+        ping_results: list[dict[str, Any]] = []
+        for nid, (addr, port) in nodes_by_id.items():
+            delay_ms = self._measure_tcp_delay_ms(addr, port) if (do_tcp and addr) else 35
+            delays.append({"nodeId": nid, "delay": int(delay_ms)})
+            ping_results.append({"nodeId": nid, "result": int(delay_ms)})
+        self.last_ping_results = ping_results
+        return delays
+
+    def get_region_to_score(self, node_delays: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Call ``POST /GamePlay/GetRegionToScore`` with WeLink node latencies (omitting Tencent)."""
+        body = [
+            {"nodeId": str(item["nodeId"]), "delay": int(item.get("delay", 50))}
+            for item in (node_delays or [])
+            if isinstance(item, dict) and str(item.get("nodeId") or "").strip()
+        ]
+        resp = self._request_json("POST", "/GamePlay/GetRegionToScore", body=body)
+        data = resp.get("data")
+        regions: list[dict[str, Any]] = []
+        if isinstance(data, list):
+            regions = [dict(item) for item in data if isinstance(item, dict)]
+        # Match live fh() / ph() ordering: regionState asc, then regionDelay asc
+        regions.sort(
+            key=lambda r: (
+                _to_nonneg_int(r.get("regionState")) if r.get("regionState") is not None else 999,
+                _to_nonneg_int(r.get("regionDelay")) if r.get("regionDelay") is not None else 9999,
+            )
+        )
+        self.last_scored_regions = regions
+        return regions
+
+    def _resolve_pay_type(self) -> int:
+        """Compute Kuro ``CommonStartGame`` ``payType`` matching live ``ka(e)`` (1=Free, 2=Pay/Card/Exp)."""
+        wallet = self.last_wallet_raw if isinstance(self.last_wallet_raw, dict) else {}
+        if _card_info_is_valid(wallet.get("experienceCardInfo"))[0] or _card_info_is_valid(wallet.get("timeCardInfo"))[0]:
+            return PAY_TYPE_PAY
+        if self.cloud_quota.get("has_pass") is True:
+            return PAY_TYPE_PAY
+        free_min = self.cloud_quota.get("free_minutes")
+        paid_min = self.cloud_quota.get("paid_minutes")
+        if (free_min is not None and free_min <= 0) and (paid_min is not None and paid_min > 0):
+            return PAY_TYPE_PAY
+        return PAY_TYPE_FREE
+
+    def build_wl_resource_data(
+        self,
+        *,
+        width: int = 1920,
+        height: int = 1080,
+        fps: int = 60,
+        bit_rate: int = 10000,
+    ) -> dict[str, Any]:
+        """Build exact ``resourceData.wlResourceData`` matching live ``Ap.getStartGameParams()``."""
+        w = int(width)
+        h = int(height)
+        f = int(fps)
+        cmd_line = (
+            f"-CloudGamePlatform=Windows -fps={f} -Dpi=96 "
+            f"-DeviceScreenResolution={w}x{h} -Device=Windows -SkipSplash -IsWeb=1"
+        )
+        biz_obj: dict[str, Any] = {
+            "btype": "",
+            "os": "WINDOWS",
+            "osVer": " Chrome/131.0.0.0 Safari/537.36",
+            "clientVer": DEFAULT_WELINK_CLIENT_VER,
+            "osCategory": "H5",
+            "isOneLine": 1,
+            "extSDK": json.dumps({"certHash": True}, separators=(",", ":")),
+        }
+        if self.last_ping_results:
+            biz_obj["ping"] = list(self.last_ping_results)
+        return {
+            "tenantKey": DEFAULT_WELINK_TENANT_KEY,
+            "gameId": DEFAULT_WELINK_GAME_ID,
+            "resolution": f"{w}x{h}",
+            "bitRate": int(bit_rate),
+            "fps": f,
+            "codecType": DEFAULT_WELINK_CODEC_H264,
+            "version": "v1.0",
+            "cmdLine": cmd_line,
+            "bizData": json.dumps(biz_obj, ensure_ascii=False, separators=(",", ":")),
+        }
 
     @staticmethod
     def _node_provider_type(node: dict[str, Any]) -> int | None:
@@ -948,49 +1582,75 @@ class KuroCloudHttpClient:
         self,
         node: dict[str, Any] | None = None,
         *,
+        node_list: list[Any] | None = None,
+        pay_type: int | None = None,
         width: int = 1920,
         height: int = 1080,
+        fps: int = 60,
     ) -> dict[str, Any]:
         """Request a cloud game session via ``POST /GamePlay/CommonStartGame``."""
+        flat_nodes: list[Any] = []
+        if node_list is not None:
+            flat_nodes = list(node_list)
+        elif self.last_scored_regions:
+            for reg in self.last_scored_regions:
+                nl = reg.get("nodeList")
+                if isinstance(nl, list):
+                    flat_nodes.extend(nl)
+        elif isinstance(node, dict):
+            if isinstance(node.get("nodeList"), list):
+                flat_nodes = list(node["nodeList"])
+            else:
+                nid = node.get("nodeId") or node.get("id") or node.get("regionId") or node.get("areaId")
+                if nid is not None and str(nid) != "":
+                    flat_nodes = [nid]
+
+        effective_pay = int(pay_type) if pay_type is not None else self._resolve_pay_type()
+        # Match live ka(e): Free(1) -> 1, anything else -> Pay(2)
+        wire_pay_type = PAY_TYPE_FREE if effective_pay == PAY_TYPE_FREE else PAY_TYPE_PAY
+
         body: dict[str, Any] = {
-            "os": "web",
-            "width": int(width),
-            "height": int(height),
+            "nodeList": flat_nodes,
+            "resourceData": {
+                "wlResourceData": self.build_wl_resource_data(width=width, height=height, fps=fps),
+            },
+            "payType": wire_pay_type,
         }
-        if isinstance(node, dict):
-            node_id = node.get("nodeId") or node.get("id") or node.get("regionId") or node.get("areaId")
-            if node_id is not None and str(node_id) != "":
-                body["nodeId"] = node_id
-            region_id = node.get("regionId") or node.get("areaId")
-            if region_id is not None and str(region_id) != "":
-                body["regionId"] = region_id
-            ptype = self._node_provider_type(node)
-            if ptype is not None:
-                body["providerType"] = ptype
-        resp = self._request_json("POST", "/GamePlay/CommonStartGame", body=body)
-        data = resp.get("data") if isinstance(resp.get("data"), dict) else dict(resp)
-        # Remember queue identifiers for CommonQueueInfo / CancelQueue
+        resp = self._request_json(
+            "POST",
+            "/GamePlay/CommonStartGame",
+            body=body,
+            allow_codes=(KURO_CODE_QUEUING,),
+        )
+        data = dict(resp.get("data")) if isinstance(resp.get("data"), dict) else dict(resp)
+        if resp.get("code") is not None:
+            data["_code"] = resp.get("code")
         q_params: dict[str, Any] = {}
         for k in ("queueId", "taskId", "orderId", "sessionId", "nodeId", "regionId"):
             if data.get(k) is not None and str(data.get(k)) != "":
                 q_params[k] = data[k]
-        if not q_params and "nodeId" in body:
-            q_params["nodeId"] = body["nodeId"]
         self.last_queue_params = q_params
-        return dict(data)
+        return data
 
     def get_queue_info(self, queue_params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Poll ``GET /GamePlay/CommonQueueInfo``."""
+        """Poll ``GET /GamePlay/CommonQueueInfo`` (tolerating ``code == 1712`` Queuing)."""
         params = dict(queue_params if queue_params is not None else self.last_queue_params)
-        resp = self._request_json("GET", "/GamePlay/CommonQueueInfo", query=params or None)
-        data = resp.get("data") if isinstance(resp.get("data"), dict) else dict(resp)
-        return dict(data)
+        resp = self._request_json(
+            "GET",
+            "/GamePlay/CommonQueueInfo",
+            query=params or None,
+            allow_codes=(KURO_CODE_QUEUING,),
+        )
+        data = dict(resp.get("data")) if isinstance(resp.get("data"), dict) else dict(resp)
+        if resp.get("code") is not None:
+            data["_code"] = resp.get("code")
+        return data
 
     def cancel_queue(self, queue_params: dict[str, Any] | None = None) -> bool:
-        """Best-effort ``POST /GamePlay/CancelQueue`` on stop/timeout/vendor fallback."""
+        """Best-effort ``GET /GamePlay/CancelQueue`` on stop/timeout/vendor fallback."""
         params = dict(queue_params if queue_params is not None else self.last_queue_params)
         try:
-            self._request_json("POST", "/GamePlay/CancelQueue", body=params or {})
+            self._request_json("GET", "/GamePlay/CancelQueue", query=params or None)
             return True
         except Exception as err:
             logger.debug("CancelQueue failed (ignored): %s", err)
@@ -1008,8 +1668,21 @@ class KuroCloudHttpClient:
         return value
 
     @classmethod
+    def _is_queuing_response(cls, data: dict[str, Any]) -> bool:
+        code = data.get("_code", data.get("code"))
+        if code is not None:
+            try:
+                if int(code) == KURO_CODE_QUEUING:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return False
+
+    @classmethod
     def _has_dispatch_ready(cls, data: dict[str, Any]) -> bool:
         if not isinstance(data, dict):
+            return False
+        if cls._is_queuing_response(data):
             return False
         dispatch = data.get("dispatchResult") or data.get("playInfo") or data.get("streamInfo")
         if dispatch:
@@ -1018,13 +1691,122 @@ class KuroCloudHttpClient:
         if status_str in ("ready", "dispatched", "assigned", "success", "allocated", "running"):
             return True
         if data.get("providerType") is not None and any(
-            k in data for k in ("packedData", "packed_data", "gsIp", "gs_ip", "wsUrl", "ws_url", "schedule")
+            k in data for k in ("packedData", "packed_data", "gsIp", "gs_ip", "wsUrl", "ws_url", "schedule", "dispatchMsg")
         ):
             return True
         return False
 
+    @staticmethod
+    def _resolve_multi_isp_ip(
+        gs_ip_raw: Any,
+        *,
+        isp_url: str = DEFAULT_WELINK_ISP_URL,
+        http_request: Callable[..., tuple[int, dict[str, str], bytes]] | None = None,
+    ) -> str:
+        """Resolve WeLink multi-ISP ``gsIp`` JSON array ``[{"type":...,"lineIp":...}]`` to a single IP."""
+        entries: list[dict[str, Any]] = []
+        if isinstance(gs_ip_raw, list):
+            entries = [e for e in gs_ip_raw if isinstance(e, dict) and e.get("lineIp")]
+        elif isinstance(gs_ip_raw, str):
+            s = gs_ip_raw.strip()
+            if s.startswith("[") and "type" in s:
+                parsed = KuroCloudHttpClient._parse_json_maybe(s)
+                if isinstance(parsed, list):
+                    entries = [e for e in parsed if isinstance(e, dict) and e.get("lineIp")]
+            else:
+                return s
+        if not entries:
+            return str(gs_ip_raw or "").strip()
+
+        matched_type = ""
+        if callable(http_request) and isp_url:
+            try:
+                boundary = f"----OkwwIsp{uuid.uuid4().hex[:12]}"
+                req_id = str(uuid.uuid4())
+                parts = [
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"requestId\"\r\n\r\n{req_id}\r\n",
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"tenantKey\"\r\n\r\n12346579916134\r\n",
+                    f"--{boundary}--\r\n",
+                ]
+                body = "".join(parts).encode("utf-8")
+                status, _hdrs, raw = http_request(
+                    "POST",
+                    f"{isp_url.rstrip('/')}/sdk_api/web/getIsp",
+                    headers={
+                        "Content-Type": f"multipart/form-data; boundary={boundary}",
+                        "User-Agent": DEFAULT_USER_AGENT,
+                    },
+                    body=body,
+                    timeout=2.0,
+                )
+                if status == 200 and raw:
+                    resp = json.loads(raw.decode("utf-8", errors="replace"))
+                    if isinstance(resp, dict) and isinstance(resp.get("data"), dict):
+                        matched_type = str(resp["data"].get("type") or "").strip()
+            except Exception as err:
+                logger.debug("WeLink getIsp probe failed (falling back to first lineIp): %s", err)
+
+        if matched_type:
+            for item in entries:
+                if str(item.get("type") or "").strip() == matched_type:
+                    return str(item["lineIp"]).strip()
+        return str(entries[0]["lineIp"]).strip()
+
     @classmethod
-    def extract_welink_dispatch(cls, payload: dict[str, Any]) -> dict[str, Any]:
+    def _build_client_sdp_info(
+        cls,
+        merged: dict[str, Any],
+        *,
+        width: int = 1920,
+        height: int = 1080,
+    ) -> dict[str, Any]:
+        """Construct WeLink 5.15.2 client ``sdpInfo`` JSON matching ``WLCG.getSDPInfo()``."""
+        codec_raw = merged.get("codecType") or merged.get("codec_type") or DEFAULT_WELINK_CODEC_H264
+        codec_int = _to_nonneg_int(codec_raw) or DEFAULT_WELINK_CODEC_H264
+        user_id = str(merged.get("userId") or merged.get("user_id") or "").strip()
+        gsm_token = str(merged.get("gsmToken") or merged.get("gsm_token") or "").strip()
+        player_id = str(merged.get("playerId") or merged.get("player_id") or "").strip()
+        player_role_raw = merged.get("playerRole") if "playerRole" in merged else merged.get("player_role")
+        player_role = "" if player_role_raw in (None, "") else str(player_role_raw)
+        return {
+            "local": {
+                "v": DEFAULT_WELINK_CLIENT_VER,
+                "os": "WINDOWS",
+                "t": "h5",
+                "dpi": 0,
+                "decode": int(codec_int),
+                "sample_rate": 48000,
+                "channel": 2,
+                "audio_format": "opus",
+                "screen_width": int(width),
+                "screen_height": int(height),
+            },
+            "user": {
+                "u": user_id,
+                "t": gsm_token,
+                "p": player_id,
+                "r": player_role,
+            },
+            "function": {
+                "tr_file_pb": 0,
+                "tr_json_pb": 0,
+                "input_ver": [1, 2, 3],
+                "support_cmd_v2": True,
+            },
+            "net": {
+                "t": "connected",
+            },
+        }
+
+    @classmethod
+    def extract_welink_dispatch(
+        cls,
+        payload: dict[str, Any],
+        *,
+        width: int = 1920,
+        height: int = 1080,
+        http_request: Callable[..., tuple[int, dict[str, str], bytes]] | None = None,
+    ) -> dict[str, Any]:
         """Inspect ``providerType`` and extract WeLink parameters, or raise ``UnsupportedNativeVendorError``."""
         if not isinstance(payload, dict):
             raise NativeStreamError("Dispatch payload must be a dict")
@@ -1038,14 +1820,22 @@ class KuroCloudHttpClient:
         if not isinstance(dispatch_obj, dict):
             dispatch_obj = {}
 
-        # Also unpack nested WeLink `schedule` JSON if present
-        schedule_obj = cls._parse_json_maybe(dispatch_obj.get("schedule") or payload.get("schedule"))
+        # Unwrap live Kuro `dispatchResult.dispatchMsg` (JSON string or dict) AND optional `schedule`
+        dispatch_msg_raw = dispatch_obj.get("dispatchMsg") if dispatch_obj.get("dispatchMsg") is not None else payload.get("dispatchMsg")
+        dispatch_msg_obj = cls._parse_json_maybe(dispatch_msg_raw)
+        schedule_obj = cls._parse_json_maybe(
+            (dispatch_msg_obj.get("schedule") if isinstance(dispatch_msg_obj, dict) else None)
+            or dispatch_obj.get("schedule")
+            or payload.get("schedule")
+        )
         merged: dict[str, Any] = {}
         if isinstance(schedule_obj, dict):
             merged.update(schedule_obj)
         merged.update(dispatch_obj)
+        if isinstance(dispatch_msg_obj, dict):
+            merged.update(dispatch_msg_obj)
 
-        # Determine providerType from top-level payload or nested dispatchResult
+        # Determine providerType from top-level payload or nested dispatchResult / dispatchMsg
         provider_type: Any = None
         for container in (payload, dispatch_obj, merged):
             for key in ("providerType", "provider_type", "supplierType", "vendorType"):
@@ -1072,8 +1862,23 @@ class KuroCloudHttpClient:
                     return payload[name]
             return default
 
-        gs_ip = str(_pick("gsIp", "gs_ip", "serverIp", "ip", default="")).strip()
-        raw_port = _pick("webRtcPort", "webrtcPort", "webrtc_port", "port", default=0)
+        isp_url = str(_pick("ispUrl", "isp_url", "paasUrl", default=DEFAULT_WELINK_ISP_URL)).strip()
+        raw_gs_ip = _pick("gsIp", "gs_ip", "serverIp", "ip", default="")
+        gs_ip = cls._resolve_multi_isp_ip(raw_gs_ip, isp_url=isp_url, http_request=http_request)
+
+        # gsVer >= 5 uses gsPort (matching WelinkCloudGame.min.js startGame)
+        gs_ver = str(_pick("gsVer", "gs_ver", default="")).strip()
+        gs_major = 0
+        if gs_ver:
+            try:
+                gs_major = int(gs_ver.split(".", 1)[0])
+            except (TypeError, ValueError):
+                gs_major = 0
+
+        if gs_major >= 5:
+            raw_port = _pick("gsPort", "gs_port", "webRtcPort", "webrtcPort", "webrtc_port", "port", default=0)
+        else:
+            raw_port = _pick("webRtcPort", "webrtcPort", "webrtc_port", "gsPort", "gs_port", "port", default=0)
         try:
             webrtc_port = int(raw_port or 0)
         except (TypeError, ValueError):
@@ -1086,19 +1891,26 @@ class KuroCloudHttpClient:
         ws_url = str(
             _pick("wsUrl", "ws_url", "signalingUrl", "signalUrl", default=DEFAULT_WELINK_SIGNALING_URL)
         ).strip()
-        isp_url = str(_pick("ispUrl", "isp_url", "paasUrl", default="")).strip()
         packed_data = _pick("packedData", "packed_data", default="")
         if isinstance(packed_data, (dict, list)):
             packed_data = json.dumps(packed_data, ensure_ascii=False)
         else:
             packed_data = str(packed_data or "")
 
-        raw_sdp = _pick("sdpInfo", "sdp_info", default={})
+        raw_sdp = _pick("sdpInfo", "sdp_info", default=None)
         sdp_parsed = cls._parse_json_maybe(raw_sdp)
-        sdp_info = sdp_parsed if isinstance(sdp_parsed, dict) else {}
+        if isinstance(sdp_parsed, dict) and sdp_parsed:
+            sdp_info = sdp_parsed
+        else:
+            sdp_info = cls._build_client_sdp_info(merged, width=width, height=height)
 
         auth = str(_pick("auth", "authToken", "sessionAuth", default="")).strip()
         verify = str(_pick("verify", "verifyCode", "sign", default="")).strip()
+        raw_preopen = _pick("isPreopen", "is_preopen", default=0)
+        try:
+            is_preopen = int(raw_preopen or 0)
+        except (TypeError, ValueError):
+            is_preopen = 0
 
         return {
             "ws_url": ws_url,
@@ -1110,27 +1922,43 @@ class KuroCloudHttpClient:
             "sdp_info": sdp_info,
             "auth": auth,
             "verify": verify,
+            "is_preopen": is_preopen,
         }
 
     def start_game_and_wait(
         self,
         *,
         node: dict[str, Any] | None = None,
+        node_list: list[Any] | None = None,
+        pay_type: int | None = None,
         timeout: float = 3600.0,
-        poll_interval: float = 3.0,
+        poll_interval: float = 5.0,
         stop_event: threading.Event | None = None,
         on_queue: Callable[[str, dict[str, Any]], None] | None = None,
         width: int = 1920,
         height: int = 1080,
+        fps: int = 60,
     ) -> dict[str, Any] | None:
         """Start Kuro Cloud game and poll ``CommonQueueInfo`` until WeLink dispatch is ready.
 
         Returns WeLink parameters dict, returns ``None`` if cancelled via ``stop_event``,
         or raises ``UnsupportedNativeVendorError`` if Kuro dispatches a non-WeLink vendor.
         """
-        start_data = self.start_game(node=node, width=width, height=height)
+        start_data = self.start_game(
+            node=node,
+            node_list=node_list,
+            pay_type=pay_type,
+            width=width,
+            height=height,
+            fps=fps,
+        )
         if self._has_dispatch_ready(start_data):
-            return self.extract_welink_dispatch(start_data)
+            return self.extract_welink_dispatch(
+                start_data,
+                width=width,
+                height=height,
+                http_request=self._http_request,
+            )
 
         # If CommonStartGame already reported a non-WeLink providerType before queueing, fail fast
         early_ptype = start_data.get("providerType")
@@ -1154,17 +1982,28 @@ class KuroCloudHttpClient:
             q_data = self.get_queue_info()
             if self._has_dispatch_ready(q_data):
                 try:
-                    return self.extract_welink_dispatch(q_data)
+                    return self.extract_welink_dispatch(
+                        q_data,
+                        width=width,
+                        height=height,
+                        http_request=self._http_request,
+                    )
                 except UnsupportedNativeVendorError:
                     self.cancel_queue()
                     raise
 
             pos = q_data.get("rank") or q_data.get("queuePos") or q_data.get("position") or q_data.get("ahead")
+            waiting_sec = _to_nonneg_int(q_data.get("waitingTime"))
             eta = q_data.get("eta") or q_data.get("waitTime") or q_data.get("estimatedTime")
             summary_parts: list[str] = []
             if pos is not None:
                 summary_parts.append(f"当前排队第 {pos} 位")
-            if eta is not None:
+            if waiting_sec is not None:
+                if waiting_sec >= 60:
+                    summary_parts.append(f"预计等待 {waiting_sec // 60} 分钟")
+                else:
+                    summary_parts.append(f"预计等待 {waiting_sec} 秒")
+            elif eta is not None:
                 summary_parts.append(f"预计等待 {eta}")
             summary = "，".join(summary_parts) or "正在云游戏队列中等待分配节点"
             if summary != last_summary:
@@ -1187,12 +2026,35 @@ class KuroCloudHttpClient:
         raise TimeoutError(f"等待库洛云游戏排队超时 ({timeout:.0f}s)")
 
     def build_on_cloud_game_login_payload(self, trace_id: str | None = None) -> dict[str, Any]:
-        """Build the exact ``OnCloudGameLogin`` response payload for in-band ``RequestLogin`` RPC."""
+        """Build the exact ``OnCloudGameLogin`` response payload matching live ``getUserLoginInfo()``."""
         return {
-            "token": self.sdk_token,
-            "cuid": self.cuid,
-            "username": self.username,
-            "TraceId": (trace_id or self.trace_id or uuid.uuid4().hex).strip(),
+            "LoginCode": 1,
+            "Uid": self.cuid,
+            "Token": self.sdk_token,
+            "UserName": self.username,
+            "TraceId": (trace_id or self.trace_id or self.device_id or str(uuid.uuid4())).strip(),
+        }
+
+    def build_prelaunch_login_payload(
+        self,
+        *,
+        width: int = 1920,
+        height: int = 1080,
+        fps: int = 60,
+        dpi: int = 96,
+        trace_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Build ``OnCloudGameLoginPreLaunch`` payload for WeLink pre-open containers (``isPreopen == 1``)."""
+        tid = (trace_id or self.trace_id or self.device_id or str(uuid.uuid4())).strip()
+        return {
+            "TraceId": tid,
+            "Platform": "Windows",
+            "Fps": int(fps),
+            "Dpi": int(dpi),
+            "DeviceResolution": {"Width": int(width), "Height": int(height)},
+            "ScreenResolution": {"Width": int(width), "Height": int(height)},
+            "Device": DEFAULT_USER_AGENT,
+            "LoginInfo": self.build_on_cloud_game_login_payload(trace_id=tid),
         }
 
 
@@ -1457,7 +2319,9 @@ class NativeStreamCaptureMethod(_OkBaseCaptureMethod):
         self.client = sidecar_client or CgmSidecarClient(self.sidecar_url, self.sidecar_token)
         self._kuro_client = kuro_client
         self._sdk_login_info: dict[str, Any] | None = None
-        self._trace_id: str = uuid.uuid4().hex
+        self._trace_id: str = str(uuid.uuid4())
+        self._is_preopen: int = 0
+        self._prelaunch_replies_sent: int = 0
 
         self.session_id: str = ""
         self.last_state: str = "stopped"
@@ -1546,6 +2410,14 @@ class NativeStreamCaptureMethod(_OkBaseCaptureMethod):
         self.last_frame_seq = 0
         self._last_frame = None
         self.ended_reason = ""
+        self._prelaunch_replies_sent = 0
+
+        sidecar_welink = dict(welink_params or {})
+        raw_preopen = sidecar_welink.pop("is_preopen", 0)
+        try:
+            self._is_preopen = int(raw_preopen or 0)
+        except (TypeError, ValueError):
+            self._is_preopen = 0
 
         created = self.client.create_session(
             game_id="okww",
@@ -1554,7 +2426,7 @@ class NativeStreamCaptureMethod(_OkBaseCaptureMethod):
             width=self._size[0],
             height=self._size[1],
             enable_audio=False,
-            welink=welink_params,
+            welink=sidecar_welink,
         )
         self.session_id = str(created["session_id"])
         self.last_state = str(created.get("state") or "connecting").lower()
@@ -1671,6 +2543,7 @@ class NativeStreamCaptureMethod(_OkBaseCaptureMethod):
 
         evt_type = str(evt.get("type") or evt.get("event") or "").strip()
         evt_key = str(evt.get("key") or evt.get("cmd") or evt.get("method") or "").strip()
+        evt_payload_str = str(evt.get("payload") or "").strip()
 
         # State change notifications
         if evt_type.lower() in ("state", "status", "session_state", "session_ended"):
@@ -1681,13 +2554,41 @@ class NativeStreamCaptureMethod(_OkBaseCaptureMethod):
             if reason:
                 self.ended_reason = reason
 
-        # In-band Kuro Cloud RequestLogin -> OnCloudGameLogin RPC
-        if evt_key == "RequestLogin" or evt_type == "RequestLogin":
-            self._respond_to_request_login(evt)
+        # Pre-open container handshake on proto_ready / channelReady
+        if evt_type.lower() in ("proto_ready", "channel_ready") and self._is_preopen == 1:
+            if self._prelaunch_replies_sent == 0:
+                self._respond_to_request_login_prelaunch(evt)
 
-    def _respond_to_request_login(self, evt: dict[str, Any]) -> bool:
-        if not self.session_id:
-            return False
+        # In-band Kuro Cloud RequestLoginPreLaunch -> SetIsWebPlatform + OnCloudGameLoginPreLaunch
+        if (
+            evt_payload_str == "RequestLoginPreLaunch"
+            or evt_key == "RequestLoginPreLaunch"
+            or evt_type == "RequestLoginPreLaunch"
+        ):
+            self._respond_to_request_login_prelaunch(evt)
+            return
+
+        # In-band Kuro Cloud RequestLogin -> OnCloudGameLogin RPC (arrives via unkeyed onGameData!)
+        if (
+            evt_payload_str == "RequestLogin"
+            or evt_key == "RequestLogin"
+            or evt_type == "RequestLogin"
+        ):
+            if self._is_preopen == 1:
+                logger.debug("Ignoring RequestLogin on pre-open container (isPreopen=1)")
+                return
+            self._respond_to_request_login(evt)
+            return
+
+        # Optional gamepad state reply when requested by UE client
+        if evt_payload_str == "RequestGamePadDevice" or evt_key == "RequestGamePadDevice":
+            self.client.send_game_data(
+                self.session_id,
+                "OnGamePadDeviceChange",
+                {"IsConnectPad": 0, "VendorId": 0, "ProductId": 0},
+            )
+
+    def _extract_incoming_trace_id(self, evt: dict[str, Any]) -> str:
         incoming_trace = ""
         raw_payload = evt.get("payload") if evt.get("payload") is not None else evt.get("data")
         parsed_payload = KuroCloudHttpClient._parse_json_maybe(raw_payload)
@@ -1700,17 +2601,27 @@ class NativeStreamCaptureMethod(_OkBaseCaptureMethod):
             ).strip()
         if not incoming_trace:
             incoming_trace = str(evt.get("TraceId") or evt.get("trace_id") or "").strip()
+        return incoming_trace
 
+    def _build_login_info_dict(self, incoming_trace: str = "") -> dict[str, Any] | None:
         if self._kuro_client is not None:
-            reply_obj = self._kuro_client.build_on_cloud_game_login_payload(trace_id=incoming_trace or None)
-        elif self._sdk_login_info is not None:
-            reply_obj = {
-                "token": str(self._sdk_login_info.get("token") or ""),
-                "cuid": str(self._sdk_login_info.get("cuid") or ""),
-                "username": str(self._sdk_login_info.get("username") or self._sdk_login_info.get("cuid") or ""),
+            return self._kuro_client.build_on_cloud_game_login_payload(trace_id=incoming_trace or None)
+        if self._sdk_login_info is not None:
+            return {
+                "LoginCode": 1,
+                "Uid": str(self._sdk_login_info.get("cuid") or ""),
+                "Token": str(self._sdk_login_info.get("token") or ""),
+                "UserName": str(self._sdk_login_info.get("username") or self._sdk_login_info.get("cuid") or ""),
                 "TraceId": incoming_trace or self._trace_id,
             }
-        else:
+        return None
+
+    def _respond_to_request_login(self, evt: dict[str, Any]) -> bool:
+        if not self.session_id:
+            return False
+        incoming_trace = self._extract_incoming_trace_id(evt)
+        reply_obj = self._build_login_info_dict(incoming_trace)
+        if reply_obj is None:
             logger.warning("Received RequestLogin on session %s but sdkLoginInfo is missing", self.session_id)
             return False
 
@@ -1718,13 +2629,57 @@ class NativeStreamCaptureMethod(_OkBaseCaptureMethod):
         if ok:
             self.login_replies_sent += 1
             logger.info(
-                "Replied to in-band RequestLogin with OnCloudGameLogin (session=%s, cuid=%s, trace=%s)",
+                "Replied to in-band RequestLogin with OnCloudGameLogin (session=%s, Uid=%s, TraceId=%s)",
                 self.session_id,
-                reply_obj.get("cuid"),
+                reply_obj.get("Uid"),
                 reply_obj.get("TraceId"),
             )
         else:
             logger.warning("Failed sending OnCloudGameLogin game_data for session %s", self.session_id)
+        return ok
+
+    def _respond_to_request_login_prelaunch(self, evt: dict[str, Any]) -> bool:
+        if not self.session_id:
+            return False
+        incoming_trace = self._extract_incoming_trace_id(evt)
+        login_info = self._build_login_info_dict(incoming_trace)
+        if login_info is None:
+            logger.warning("Received RequestLoginPreLaunch on session %s but sdkLoginInfo is missing", self.session_id)
+            return False
+
+        w, h = self._size
+        if self._kuro_client is not None:
+            prelaunch_obj = self._kuro_client.build_prelaunch_login_payload(
+                width=w,
+                height=h,
+                trace_id=incoming_trace or None,
+            )
+        else:
+            tid = incoming_trace or self._trace_id
+            prelaunch_obj = {
+                "TraceId": tid,
+                "Platform": "Windows",
+                "Fps": 60,
+                "Dpi": 96,
+                "DeviceResolution": {"Width": int(w), "Height": int(h)},
+                "ScreenResolution": {"Width": int(w), "Height": int(h)},
+                "Device": DEFAULT_USER_AGENT,
+                "LoginInfo": login_info,
+            }
+
+        self.client.send_game_data(self.session_id, "SetIsWebPlatform", "1")
+        ok = self.client.send_game_data(self.session_id, "OnCloudGameLoginPreLaunch", prelaunch_obj)
+        if ok:
+            self._prelaunch_replies_sent += 1
+            self.login_replies_sent += 1
+            logger.info(
+                "Replied to pre-open RequestLoginPreLaunch (session=%s, Uid=%s, TraceId=%s)",
+                self.session_id,
+                login_info.get("Uid"),
+                prelaunch_obj.get("TraceId"),
+            )
+        else:
+            logger.warning("Failed sending OnCloudGameLoginPreLaunch game_data for session %s", self.session_id)
         return ok
 
     # ── Frame capture (OK-WW BaseCaptureMethod interface) ──

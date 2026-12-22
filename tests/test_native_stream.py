@@ -33,11 +33,19 @@ from plugins.headless_cloud.config_overlay import (
     build_headless_ok_config,
     encrypt_secret,
 )
+from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
 from plugins.headless_cloud.hooks import _handle_cloud_dom_disconnect, _is_cloud_web_lobby
 from plugins.headless_cloud.native_stream import (
     CGMF_FORMAT_BGR24,
     CGMF_MAGIC,
     CgmSidecarClient,
+    DEFAULT_KURO_APP_VERSION,
+    DEFAULT_KURO_PLATFORM,
+    DEFAULT_WELINK_CLIENT_VER,
+    DEFAULT_WELINK_CODEC_H264,
+    DEFAULT_WELINK_GAME_ID,
+    DEFAULT_WELINK_TENANT_KEY,
+    KURO_CODE_QUEUING,
     KuroCloudHttpClient,
     NativeRawFrame,
     NativeStreamCaptureMethod,
@@ -373,13 +381,20 @@ def _make_fake_kuro_transport(routes: dict[tuple[str, str], Any]) -> tuple[Any, 
     ) -> tuple[int, dict[str, str], bytes]:
         parsed = urllib.parse.urlsplit(url)
         key = (method.upper(), parsed.path)
+        parsed_body: Any = None
+        if body:
+            try:
+                parsed_body = json.loads(body.decode("utf-8"))
+            except Exception:
+                parsed_body = body.decode("utf-8", errors="replace")
         calls.append(
             {
                 "method": method.upper(),
+                "url": url,
                 "path": parsed.path,
                 "query": dict(urllib.parse.parse_qsl(parsed.query)),
                 "headers": dict(headers or {}),
-                "body": json.loads(body.decode("utf-8")) if body else None,
+                "body": parsed_body,
             }
         )
         handler = routes.get(key)
@@ -394,6 +409,67 @@ def _make_fake_kuro_transport(routes: dict[tuple[str, str], Any]) -> tuple[Any, 
         return status, {"content-type": "application/json"}, raw
 
     return _transport, calls
+
+
+def _snappy_compress_literal_only(raw: bytes) -> bytes:
+    """Encode ``raw`` as a valid Snappy stream using literal runs (for LevelDB ``.ldb`` tests)."""
+    def _varint(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            if v:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    out = bytearray(_varint(len(raw)))
+    pos = 0
+    while pos < len(raw):
+        chunk = raw[pos : pos + 60]
+        out.append(((len(chunk) - 1) << 2) | 0x00)
+        out.extend(chunk)
+        pos += len(chunk)
+    return bytes(out)
+
+
+def _build_minimal_leveldb_sstable(data_block_raw: bytes, *, snappy: bool = True) -> bytes:
+    """Build a minimal valid LevelDB SSTable (``.ldb``) containing one data block."""
+    def _varint(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = v & 0x7F
+            v >>= 7
+            if v:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    payload = _snappy_compress_literal_only(data_block_raw) if snappy else data_block_raw
+    comp_type = b"\x01" if snappy else b"\x00"
+    data_off = 0
+    data_sz = len(payload)
+    buf = bytearray(payload + comp_type + b"\x00\x00\x00\x00")
+
+    # Metaindex block (empty: 1 restart at 0)
+    meta_off = len(buf)
+    meta_raw = struct.pack("<II", 0, 1)
+    buf.extend(meta_raw + b"\x00" + b"\x00\x00\x00\x00")
+
+    # Index block with single entry pointing to data block
+    val_handle = _varint(data_off) + _varint(data_sz)
+    key_bytes = b"k"
+    idx_entry = _varint(0) + _varint(len(key_bytes)) + _varint(len(val_handle)) + key_bytes + val_handle
+    idx_raw = idx_entry + struct.pack("<II", 0, 1)
+    idx_off = len(buf)
+    buf.extend(idx_raw + b"\x00" + b"\x00\x00\x00\x00")
+
+    footer_handles = _varint(meta_off) + _varint(len(meta_raw)) + _varint(idx_off) + _varint(len(idx_raw))
+    footer = footer_handles.ljust(40, b"\x00") + b"\x57\xfb\x80\x8b\x24\x75\x47\xdb"
+    buf.extend(footer)
+    return bytes(buf)
 
 
 def _write_encrypted_kuro_session(
@@ -498,7 +574,7 @@ def test_load_persisted_sdk_login_info_enc_and_leveldb(tmp_path: Path):
     assert loaded["token"] == "sdk-tok-xyz"
     assert loaded["username"] == "rover_user"
 
-    # LevelDB fallback when .enc is absent
+    # LevelDB fallback when .enc is absent (ASCII WAL .log)
     profile_root = tmp_path / "profiles"
     ldb_dir = profile_root / "acc2" / "Default" / "Local Storage" / "leveldb"
     ldb_dir.mkdir(parents=True, exist_ok=True)
@@ -516,6 +592,85 @@ def test_load_persisted_sdk_login_info_enc_and_leveldb(tmp_path: Path):
     assert loaded2["token"] == "tok-2"
     assert loaded2["username"] == "u2"
 
+    # Snappy-compressed .ldb SSTable + UTF-16LE value with Chinese username + persisted useMcCloudGameDid
+    ldb_dir3 = profile_root / "acc3" / "Default" / "Local Storage" / "leveldb"
+    ldb_dir3.mkdir(parents=True, exist_ok=True)
+    store_json = json.dumps(
+        {"sdkLoginInfo": {"cuid": "cuid-cn-3003", "token": "tok-cn-3", "username": "漂泊者鸣潮"}},
+        ensure_ascii=False,
+    )
+    u16_entry = (
+        b"_https://mc.kurogames.com\x00\x01useMcCloudGameAppStore\x00"
+        + store_json.encode("utf-16le")
+        + b"\x00\x01useMcCloudGameDid\x010193aabb-ccdd-7eee-8fff-112233445566"
+    )
+    (ldb_dir3 / "000007.ldb").write_bytes(_build_minimal_leveldb_sstable(u16_entry, snappy=True))
+
+    loaded3 = load_persisted_sdk_login_info(
+        "acc3",
+        sessions_dir=configs_dir / "cloud_sessions",
+        key_path=configs_dir / ".headless_cloud.key",
+        profile_root=profile_root,
+    )
+    assert loaded3 is not None
+    assert loaded3["cuid"] == "cuid-cn-3003"
+    assert loaded3["token"] == "tok-cn-3"
+    assert loaded3["username"] == "漂泊者鸣潮"
+    assert loaded3["device_id"] == "0193aabb-ccdd-7eee-8fff-112233445566"
+
+
+def test_export_storage_state_merges_live_page_local_storage(tmp_path: Path):
+    """Verify HeadlessBrowserCaptureMethod.export_storage_state() merges live localStorage over CDP."""
+    cap = HeadlessBrowserCaptureMethod({"resolution": (1280, 720), "profile_root": str(tmp_path)}, exit_event=None)
+    try:
+        class _FakeBrowser:
+            async def storage_state(self) -> dict[str, Any]:
+                # Playwright over CDP commonly omits origins/localStorage
+                return {"cookies": [{"name": "sid", "value": "1"}], "origins": []}
+
+        class _FakePage:
+            def is_closed(self) -> bool:
+                return False
+
+            async def evaluate(self, _script: str) -> dict[str, Any]:
+                return {
+                    "origin": "https://mc.kurogames.com",
+                    "items": {
+                        "useMcCloudGameAppStore": json.dumps(
+                            {"sdkLoginInfo": {"cuid": "cuid-cdp-1", "token": "tok-cdp-1", "username": "鸣潮玩家"}},
+                            ensure_ascii=False,
+                        ),
+                        "useMcCloudGameDid": "01931111-2222-7333-8444-555566667777",
+                    },
+                }
+
+        cap.browser = _FakeBrowser()
+        cap.page = _FakePage()
+        state = cap.export_storage_state()
+        assert isinstance(state, dict)
+        assert "local_storage" in state
+        assert "useMcCloudGameAppStore" in state["local_storage"]
+        assert len(state["origins"]) == 1
+        assert state["origins"][0]["origin"] == "https://mc.kurogames.com"
+
+        # Round-trip through encrypted session file and load_persisted_sdk_login_info
+        configs_dir = tmp_path / "configs"
+        s_dir = configs_dir / "cloud_sessions"
+        s_dir.mkdir(parents=True, exist_ok=True)
+        kp = configs_dir / ".headless_cloud.key"
+        (s_dir / "cdp_acc.enc").write_text(
+            encrypt_secret(json.dumps(state, ensure_ascii=False), key_path=kp),
+            encoding="utf-8",
+        )
+        loaded = load_persisted_sdk_login_info("cdp_acc", sessions_dir=s_dir, key_path=kp)
+        assert loaded is not None
+        assert loaded["cuid"] == "cuid-cdp-1"
+        assert loaded["token"] == "tok-cdp-1"
+        assert loaded["username"] == "鸣潮玩家"
+        assert loaded["device_id"] == "01931111-2222-7333-8444-555566667777"
+    finally:
+        cap.close()
+
 
 # ── 2. KuroCloudHttpClient tests ──
 
@@ -524,43 +679,69 @@ def test_kuro_http_client_welink_login_wallet_node_queue_flow():
     queue_polls = {"n": 0}
     welink_dispatch = {
         "providerType": PROVIDER_TYPE_WELINK,
-        "dispatchResult": json.dumps(
-            {
-                "wsUrl": "wss://webrtc-signaling.vlinkcloud.cn/ws-proxy",
-                "gsIp": "10.20.30.40",
-                "webRtcPort": 18888,
-                "ispUrl": "https://paas-sdk.vlinkcloud.cn",
-                "packedData": "PACKED_PAYLOAD_ABC",
-                "sdpInfo": {"iceServers": []},
-                "auth": "welink-auth-token",
-                "verify": "welink-verify-sig",
-            }
-        ),
+        "dispatchResult": {
+            "dispatchMsg": json.dumps(
+                {
+                    "gsIp": json.dumps(
+                        [
+                            {"type": "CUCC", "lineIp": "10.20.30.41"},
+                            {"type": "CTCC", "lineIp": "10.20.30.40"},
+                        ]
+                    ),
+                    "gsVer": "5.2.0",
+                    "gsPort": 18888,
+                    "webRtcPort": 17777,
+                    "packedData": "PACKED_PAYLOAD_ABC",
+                    "userId": "wl-uid-777",
+                    "gsmToken": "wl-gsm-tok-777",
+                    "codecType": 18,
+                    "auth": "welink-auth-token",
+                    "verify": "welink-verify-sig",
+                    "isPreopen": 0,
+                }
+            )
+        },
     }
 
     def _queue_info(_call: dict[str, Any]) -> dict[str, Any]:
         queue_polls["n"] += 1
         if queue_polls["n"] == 1:
-            return {"code": 0, "data": {"status": "queuing", "rank": 3, "eta": "30s"}}
-        return {"code": 0, "data": {"status": "ready", **welink_dispatch}}
+            return {"code": KURO_CODE_QUEUING, "data": {"waitingTime": 120}}
+        return {"code": 0, "data": welink_dispatch}
 
     transport, calls = _make_fake_kuro_transport(
         {
-            ("POST", "/Login/Login"): {"code": 0, "data": {"token": "cloud-session-token", "username": "RoverCN"}},
+            ("POST", "/Login/Login"): {
+                "code": 0,
+                "data": {"token": "cloud-session-token", "username": "RoverCN", "regionSelectModel": 0},
+            },
+            ("POST", "/GamePlay/CommonQueueSetRegionSelectModel"): {"code": 0, "data": {}},
             ("GET", "/Message/WalletInfo"): {
                 "code": 0,
-                "data": {"hasPass": True, "passName": "畅玩卡", "cardRemainDays": 12, "freeMinutes": 60, "paidMinutes": 30},
+                "data": {
+                    "freeTimeInfo": {"leftSeconds": 3600},
+                    "payTimeInfo": {"leftSeconds": 1800},
+                    "timeCardInfo": {"day": 12, "hour": 4, "minute": 0, "second": 0},
+                    "experienceCardInfo": {"day": 0, "hour": 0, "minute": 0, "second": 0},
+                    "coin": 0,
+                },
             },
-            ("GET", "/GamePlay/NodeList"): {
+            ("GET", "/ping/4120124b338103132c4ac2f6b19e8e52.html"): {
+                "lines": [
+                    {"nodeId": "2001010", "lineH5Addr": "ty-nps-speed.vlinkcloud.cn", "lineH5Port": "443", "status": 1},
+                    {"nodeId": "2001021", "lineH5Addr": "jh-nps-speed.vlinkcloud.cn", "lineH5Port": "443", "status": 1},
+                ]
+            },
+            ("POST", "/GamePlay/GetRegionToScore"): {
                 "code": 0,
                 "data": [
-                    {"nodeId": "node-tc", "providerType": PROVIDER_TYPE_TENCENT_GAMEMATRIX, "queueCount": 0, "latency": 10},
-                    {"nodeId": "node-wl-busy", "providerType": PROVIDER_TYPE_WELINK, "queueCount": 20, "latency": 40},
-                    {"nodeId": "node-wl-best", "providerType": PROVIDER_TYPE_WELINK, "queueCount": 2, "latency": 15},
+                    {"regionName": "华东", "regionState": 1, "regionDelay": 25, "nodeList": ["2001021"]},
+                    {"regionName": "华北", "regionState": 2, "regionDelay": 40, "nodeList": ["2001010"]},
                 ],
             },
-            ("POST", "/GamePlay/CommonStartGame"): {"code": 0, "data": {"queueId": "q-42", "status": "queuing"}},
+            ("POST", "/GamePlay/CommonStartGame"): {"code": KURO_CODE_QUEUING, "data": {"waitingTime": 120}},
             ("GET", "/GamePlay/CommonQueueInfo"): _queue_info,
+            ("POST", "/sdk_api/web/getIsp"): {"code": 200, "data": {"type": "CTCC"}},
         }
     )
 
@@ -575,54 +756,132 @@ def test_kuro_http_client_welink_login_wallet_node_queue_flow():
     assert client.cloud_token == "cloud-session-token"
     assert client.sdk_token == "sdk-tok-777"
     assert client.username == "RoverCN"
+    assert client.region_select_model == 0
+
+    # Verify POST /Login/Login exact v3.4.0 request body and NO x-token header
+    login_call = calls[0]
+    assert "x-token" not in login_call["headers"]
+    assert login_call["body"] == {
+        "loginType": 1,
+        "userId": "cuid-777",
+        "userName": "rover777",
+        "token": "sdk-tok-777",
+        "deviceId": "trace-fixed-777",
+        "platform": DEFAULT_KURO_PLATFORM,
+        "appVersion": DEFAULT_KURO_APP_VERSION,
+    }
+
+    assert client.ensure_region_select_model() is True
+    assert client.region_select_model == 2
 
     quota = client.get_wallet_info(raise_if_exhausted=True)
     assert quota["checked"] is True
     assert quota["has_pass"] is True
+    assert quota["pass_name"] == "畅玩卡"
     assert quota["pass_days_left"] == 12
+    assert quota["free_minutes"] == 60
+    assert quota["paid_minutes"] == 30
     assert quota["remaining_minutes"] == 90
     assert quota["can_play"] is True
     assert quota["exhausted"] is False
 
-    nodes = client.get_node_list()
-    preferred = client.select_preferred_node(nodes)
-    assert preferred is not None
-    assert preferred["nodeId"] == "node-wl-best"
+    ping_nodes = client.fetch_welink_ping_nodes(measure_tcp=False)
+    assert [n["nodeId"] for n in ping_nodes] == ["2001010", "2001021"]
+    regions = client.get_region_to_score(ping_nodes)
+    assert regions[0]["regionName"] == "华东"
 
     queue_updates: list[str] = []
     welink = client.start_game_and_wait(
-        node=preferred,
         timeout=5.0,
         poll_interval=0.01,
         on_queue=lambda s, _d: queue_updates.append(s),
     )
     assert welink is not None
     assert welink["ws_url"] == "wss://webrtc-signaling.vlinkcloud.cn/ws-proxy"
-    assert welink["gs_ip"] == "10.20.30.40"
-    assert welink["webrtc_port"] == 18888
+    assert welink["gs_ip"] == "10.20.30.40"  # CTCC selected via getIsp
+    assert welink["webrtc_port"] == 18888  # gsPort used for gsVer 5.2.0
     assert welink["gs_url"] == "ws://10.20.30.40:18888"
-    assert welink["isp_url"] == "https://paas-sdk.vlinkcloud.cn"
     assert welink["packed_data"] == "PACKED_PAYLOAD_ABC"
-    assert welink["sdp_info"] == {"iceServers": []}
+    assert welink["sdp_info"]["local"]["v"] == DEFAULT_WELINK_CLIENT_VER
+    assert welink["sdp_info"]["local"]["decode"] == DEFAULT_WELINK_CODEC_H264
+    assert welink["sdp_info"]["user"]["u"] == "wl-uid-777"
+    assert welink["sdp_info"]["user"]["t"] == "wl-gsm-tok-777"
     assert welink["auth"] == "welink-auth-token"
     assert welink["verify"] == "welink-verify-sig"
-    assert queue_updates and "3" in queue_updates[0]
+    assert welink["is_preopen"] == 0
+    assert queue_updates and "2 分钟" in queue_updates[0]
 
-    # Verify required Kuro Cloud headers on every request
-    for c in calls:
+    # Verify Kuro Cloud API headers & exact CommonStartGame payload
+    kuro_calls = [c for c in calls if "cloud-game-sh.aki-game.com" in c["url"]]
+    for c in kuro_calls:
         assert c["headers"]["x-b3-traceid"] == "trace-fixed-777"
         assert c["headers"]["x-os"] == "web"
-    assert calls[0]["headers"]["x-token"] == "sdk-tok-777"
-    assert calls[1]["headers"]["x-token"] == "cloud-session-token"
-    assert calls[3]["body"]["nodeId"] == "node-wl-best"
+    for c in kuro_calls[1:]:
+        assert c["headers"]["x-token"] == "cloud-session-token"
+
+    start_call = next(c for c in calls if c["path"] == "/GamePlay/CommonStartGame")
+    assert start_call["body"]["nodeList"] == ["2001021", "2001010"]
+    assert start_call["body"]["payType"] == 2  # Card active -> Pay(2)
+    wl_res = start_call["body"]["resourceData"]["wlResourceData"]
+    assert wl_res["tenantKey"] == DEFAULT_WELINK_TENANT_KEY
+    assert wl_res["gameId"] == DEFAULT_WELINK_GAME_ID
+    assert wl_res["resolution"] == "1920x1080"
+    assert wl_res["bitRate"] == 10000
+    assert wl_res["fps"] == 60
+    assert wl_res["codecType"] == 18
+    assert wl_res["version"] == "v1.0"
+    assert "-IsWeb=1" in wl_res["cmdLine"]
+    biz = json.loads(wl_res["bizData"])
+    assert biz["clientVer"] == DEFAULT_WELINK_CLIENT_VER
+    assert biz["isOneLine"] == 1
 
 
-def test_kuro_http_client_wallet_zero_playtime_raises():
+def test_kuro_http_client_wallet_zero_playtime_and_live_v340_nested_schema():
+    # Live v3.4.0: coin=0 MUST NOT cause false exhausted when freeTimeInfo.leftSeconds > 0
+    q_free = parse_kuro_wallet_quota(
+        {
+            "freeTimeInfo": {"leftSeconds": 36000},
+            "payTimeInfo": {"leftSeconds": 0},
+            "timeCardInfo": {"day": 0, "hour": 0, "minute": 0, "second": 0},
+            "experienceCardInfo": {"day": 0, "hour": 0, "minute": 0, "second": 0},
+            "coin": 0,
+        }
+    )
+    assert q_free["checked"] is True
+    assert q_free["has_pass"] is False
+    assert q_free["free_minutes"] == 600
+    assert q_free["paid_minutes"] == 0
+    assert q_free["remaining_minutes"] == 600
+    assert q_free["can_play"] is True
+    assert q_free["exhausted"] is False
+
+    # Live v3.4.0: active experienceCardInfo with 0 free/paid/coin is playable
+    q_exp = parse_kuro_wallet_quota(
+        {
+            "freeTimeInfo": {"leftSeconds": 0},
+            "payTimeInfo": {"leftSeconds": 0},
+            "timeCardInfo": {"day": 0, "hour": 0, "minute": 0, "second": 0},
+            "experienceCardInfo": {"day": 0, "hour": 5, "minute": 10, "second": 0},
+            "coin": 0,
+        }
+    )
+    assert q_exp["has_pass"] is True
+    assert q_exp["pass_name"] == "体验卡"
+    assert q_exp["can_play"] is True
+    assert q_exp["exhausted"] is False
+
+    # Live v3.4.0: truly exhausted (all zeros)
     transport, _ = _make_fake_kuro_transport(
         {
             ("GET", "/Message/WalletInfo"): {
                 "code": 0,
-                "data": {"hasPass": False, "freeMinutes": 0, "paidMinutes": 0},
+                "data": {
+                    "freeTimeInfo": {"leftSeconds": 0},
+                    "payTimeInfo": {"leftSeconds": 0},
+                    "timeCardInfo": {"day": 0, "hour": 0, "minute": 0, "second": 0},
+                    "experienceCardInfo": {"day": 0, "hour": 0, "minute": 0, "second": 0},
+                    "coin": 0,
+                },
             },
         }
     )
@@ -633,7 +892,7 @@ def test_kuro_http_client_wallet_zero_playtime_raises():
     assert exc_info.value.cloud_quota["remaining_minutes"] == 0
     assert exc_info.value.cloud_quota["can_play"] is False
 
-    # Also test seconds-based WalletInfo
+    # Legacy flat seconds-based WalletInfo still works
     q_sec = parse_kuro_wallet_quota({"hasPass": False, "freeSeconds": 90, "paidSeconds": 0})
     assert q_sec["remaining_minutes"] == 2
     assert q_sec["exhausted"] is False
@@ -642,16 +901,15 @@ def test_kuro_http_client_wallet_zero_playtime_raises():
 def test_kuro_http_client_tencent_provider_type_3_raises_unsupported_vendor():
     transport, calls = _make_fake_kuro_transport(
         {
-            ("POST", "/GamePlay/CommonStartGame"): {"code": 0, "data": {"queueId": "q-tc-9"}},
+            ("POST", "/GamePlay/CommonStartGame"): {"code": KURO_CODE_QUEUING, "data": {"waitingTime": 30}},
             ("GET", "/GamePlay/CommonQueueInfo"): {
                 "code": 0,
                 "data": {
-                    "status": "ready",
                     "providerType": PROVIDER_TYPE_TENCENT_GAMEMATRIX,
                     "dispatchResult": {"gamematrixSession": "tx-123"},
                 },
             },
-            ("POST", "/GamePlay/CancelQueue"): {"code": 0, "data": {}},
+            ("GET", "/GamePlay/CancelQueue"): {"code": 0, "data": {}},
         }
     )
     client = KuroCloudHttpClient({"cuid": "c1", "token": "t1"}, http_request=transport)
@@ -659,7 +917,8 @@ def test_kuro_http_client_tencent_provider_type_3_raises_unsupported_vendor():
         client.start_game_and_wait(timeout=3.0, poll_interval=0.01)
     assert exc_info.value.provider_type == 3
     assert "Tencent GameMatrix" in exc_info.value.provider_name
-    assert any(c["path"] == "/GamePlay/CancelQueue" for c in calls)
+    cancel_calls = [c for c in calls if c["path"] == "/GamePlay/CancelQueue"]
+    assert cancel_calls and cancel_calls[0]["method"] == "GET"
 
 
 def test_kuro_http_client_cancel_queue_on_stop_and_auth_or_maintenance_errors():
@@ -667,29 +926,73 @@ def test_kuro_http_client_cancel_queue_on_stop_and_auth_or_maintenance_errors():
 
     def _always_queuing(_call: dict[str, Any]) -> dict[str, Any]:
         stop_evt.set()
-        return {"code": 0, "data": {"status": "queuing", "rank": 5}}
+        return {"code": KURO_CODE_QUEUING, "data": {"waitingTime": 45}}
 
     transport, calls = _make_fake_kuro_transport(
         {
-            ("POST", "/GamePlay/CommonStartGame"): {"code": 0, "data": {"queueId": "q-stop"}},
+            ("POST", "/GamePlay/CommonStartGame"): {"code": KURO_CODE_QUEUING, "data": {"waitingTime": 45}},
             ("GET", "/GamePlay/CommonQueueInfo"): _always_queuing,
-            ("POST", "/GamePlay/CancelQueue"): {"code": 0, "data": {}},
+            ("GET", "/GamePlay/CancelQueue"): {"code": 0, "data": {}},
         }
     )
     client = KuroCloudHttpClient({"cuid": "c1", "token": "t1"}, http_request=transport)
     res = client.start_game_and_wait(timeout=5.0, poll_interval=0.01, stop_event=stop_evt)
     assert res is None
-    assert any(c["path"] == "/GamePlay/CancelQueue" for c in calls)
+    cancel_calls = [c for c in calls if c["path"] == "/GamePlay/CancelQueue"]
+    assert cancel_calls and cancel_calls[0]["method"] == "GET"
+
+    # Kuro 3xx auth error codes (315, 317, 319, 320) -> CloudLoginRequiredError
+    for code in (315, 317, 319, 320):
+        t_auth, _ = _make_fake_kuro_transport({("POST", "/Login/Login"): {"code": code, "msg": "auth err"}})
+        with pytest.raises(CloudLoginRequiredError):
+            KuroCloudHttpClient({"cuid": "c1", "token": "expired"}, http_request=t_auth).login()
+
+    # Kuro 304 / 305 maintenance codes -> ServerMaintenanceError
+    for code in (304, 305):
+        t_maint, _ = _make_fake_kuro_transport({("POST", "/Login/Login"): {"code": code, "msg": "closed"}})
+        with pytest.raises(ServerMaintenanceError):
+            KuroCloudHttpClient({"cuid": "c1", "token": "t1"}, http_request=t_maint).login()
 
     # 401 -> CloudLoginRequiredError
-    t_auth, _ = _make_fake_kuro_transport({("POST", "/Login/Login"): (401, {"code": 401, "msg": "token expired"})})
+    t_401, _ = _make_fake_kuro_transport({("POST", "/Login/Login"): (401, {"code": 401, "msg": "token expired"})})
     with pytest.raises(CloudLoginRequiredError):
-        KuroCloudHttpClient({"cuid": "c1", "token": "expired"}, http_request=t_auth).login()
+        KuroCloudHttpClient({"cuid": "c1", "token": "expired"}, http_request=t_401).login()
 
-    # Maintenance -> ServerMaintenanceError
-    t_maint, _ = _make_fake_kuro_transport({("POST", "/Login/Login"): {"code": 5000, "msg": "服务器正在维护中"}})
+    # Keyword maintenance -> ServerMaintenanceError
+    t_kw_maint, _ = _make_fake_kuro_transport({("POST", "/Login/Login"): {"code": 5000, "msg": "服务器正在维护中"}})
     with pytest.raises(ServerMaintenanceError):
-        KuroCloudHttpClient({"cuid": "c1", "token": "t1"}, http_request=t_maint).login()
+        KuroCloudHttpClient({"cuid": "c1", "token": "t1"}, http_request=t_kw_maint).login()
+
+
+def test_extract_welink_dispatch_multi_isp_fallback_and_gsver_port():
+    # Multi-ISP fallback to first lineIp when getIsp unavailable + gsVer < 5 uses webRtcPort
+    dispatch = KuroCloudHttpClient.extract_welink_dispatch(
+        {
+            "providerType": 1,
+            "dispatchResult": {
+                "dispatchMsg": json.dumps(
+                    {
+                        "gsIp": json.dumps([{"type": "CMCC", "lineIp": "11.22.33.44"}, {"type": "CTCC", "lineIp": "55.66.77.88"}]),
+                        "gsVer": "4.9.1",
+                        "webRtcPort": 19100,
+                        "gsPort": 29100,
+                        "packedData": "PD1",
+                        "userId": "u1",
+                        "gsmToken": "t1",
+                        "isPreopen": 1,
+                    }
+                )
+            },
+        },
+        width=1280,
+        height=720,
+    )
+    assert dispatch["gs_ip"] == "11.22.33.44"
+    assert dispatch["webrtc_port"] == 19100
+    assert dispatch["gs_url"] == "ws://11.22.33.44:19100"
+    assert dispatch["sdp_info"]["local"]["screen_width"] == 1280
+    assert dispatch["sdp_info"]["local"]["screen_height"] == 720
+    assert dispatch["is_preopen"] == 1
 
 
 # ── 3. NativeStreamCaptureMethod + RequestLogin->OnCloudGameLogin + NativeStreamInteraction ──
@@ -697,11 +1000,11 @@ def test_kuro_http_client_cancel_queue_on_stop_and_auth_or_maintenance_errors():
 
 def test_native_capture_and_interaction_against_mock_sidecar():
     server = _MockSidecarServer(token="sidecar-secret-42", width=8, height=4).start()
+    # Live Kuro sends RequestLogin via UNKEYED onGameData (type="game_data", payload="RequestLogin")
     server.events_to_push = [
         {
             "type": "game_data",
-            "key": "RequestLogin",
-            "payload": json.dumps({"TraceId": "rpc-trace-999"}),
+            "payload": "RequestLogin",
         }
     ]
     try:
@@ -726,26 +1029,33 @@ def test_native_capture_and_interaction_against_mock_sidecar():
             "webrtc_port": 12345,
             "isp_url": "https://paas-sdk.vlinkcloud.cn",
             "packed_data": "PACKED",
-            "sdp_info": {},
+            "sdp_info": {"local": {"v": DEFAULT_WELINK_CLIENT_VER}},
             "auth": "a1",
             "verify": "v1",
+            "is_preopen": 0,
         }
         sdk_info = {"cuid": "cuid-888", "token": "sdk-token-888", "username": "rover888"}
-        created = cap.start_session(welink_params, sdk_login_info=sdk_info, wait_streaming_timeout=3.0)
+        created = cap.start_session(
+            welink_params,
+            sdk_login_info=sdk_info,
+            trace_id="rpc-trace-999",
+            wait_streaming_timeout=3.0,
+        )
         assert created["session_id"] == "sess-1"
         assert cap.connected() is True
         assert cap.has_live_webrtc_video() is True
         assert cap.frame_source == "Native WeLink"
 
-        # Verify POST /api/sessions payload
+        # Verify POST /api/sessions payload (and is_preopen stripped from WeLinkConfig)
         assert len(server.created_sessions) == 1
         sess_req = server.created_sessions[0]
         assert sess_req["game_id"] == "okww"
         assert sess_req["protocol"] == "welink"
         assert sess_req["enable_audio"] is False
         assert sess_req["welink"]["packed_data"] == "PACKED"
+        assert "is_preopen" not in sess_req["welink"]
 
-        # Wait for in-band RequestLogin -> OnCloudGameLogin RPC reply via /events -> /game_data
+        # Wait for in-band unkeyed RequestLogin -> OnCloudGameLogin RPC reply via /events -> /game_data
         assert server.game_data_event.wait(timeout=3.0), "Expected OnCloudGameLogin game_data reply"
         deadline = time.monotonic() + 2.0
         while cap.login_replies_sent < 1 and time.monotonic() < deadline:
@@ -755,9 +1065,10 @@ def test_native_capture_and_interaction_against_mock_sidecar():
         assert gd["key"] == "OnCloudGameLogin"
         gd_payload = json.loads(gd["payload"])
         assert gd_payload == {
-            "token": "sdk-token-888",
-            "cuid": "cuid-888",
-            "username": "rover888",
+            "LoginCode": 1,
+            "Uid": "cuid-888",
+            "Token": "sdk-token-888",
+            "UserName": "rover888",
             "TraceId": "rpc-trace-999",
         }
 
@@ -835,6 +1146,57 @@ def test_native_capture_and_interaction_against_mock_sidecar():
         assert cap.connected() is False
         assert server.deleted_sessions == ["sess-1"]
         assert server.auth_failures == 0
+    finally:
+        server.stop()
+
+
+def test_native_capture_preopen_mode_responds_with_prelaunch_login():
+    server = _MockSidecarServer(token="sidecar-preopen", width=1920, height=1080).start()
+    server.events_to_push = [
+        {"type": "game_data", "payload": "RequestLogin"},  # ignored when isPreopen == 1
+        {"type": "game_data", "payload": "RequestLoginPreLaunch"},
+    ]
+    try:
+        cap = NativeStreamCaptureMethod(
+            {
+                "resolution": (1920, 1080),
+                "account_tag": "pre_acc",
+                "native_sidecar_url": server.url,
+                "native_sidecar_token": "sidecar-preopen",
+            }
+        )
+        welink_params = {
+            "ws_url": "wss://webrtc-signaling.vlinkcloud.cn/ws-proxy",
+            "gs_url": "ws://10.0.0.2:12345",
+            "gs_ip": "10.0.0.2",
+            "webrtc_port": 12345,
+            "packed_data": "PACKED_PRE",
+            "sdp_info": {},
+            "is_preopen": 1,
+        }
+        sdk_info = {"cuid": "cuid-pre", "token": "tok-pre", "username": "pre_user"}
+        cap.start_session(welink_params, sdk_login_info=sdk_info, trace_id="trace-pre", wait_streaming_timeout=3.0)
+
+        deadline = time.monotonic() + 3.0
+        while len(server.game_data) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        keys = [item["key"] for item in server.game_data]
+        assert "OnCloudGameLogin" not in keys
+        assert keys == ["SetIsWebPlatform", "OnCloudGameLoginPreLaunch"]
+        assert server.game_data[0]["payload"] == "1"
+        pre_payload = json.loads(server.game_data[1]["payload"])
+        assert pre_payload["TraceId"] == "trace-pre"
+        assert pre_payload["Platform"] == "Windows"
+        assert pre_payload["DeviceResolution"] == {"Width": 1920, "Height": 1080}
+        assert pre_payload["LoginInfo"] == {
+            "LoginCode": 1,
+            "Uid": "cuid-pre",
+            "Token": "tok-pre",
+            "UserName": "pre_user",
+            "TraceId": "trace-pre",
+        }
+        cap.close()
     finally:
         server.stop()
 
