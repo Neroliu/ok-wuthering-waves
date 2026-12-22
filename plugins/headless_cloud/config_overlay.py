@@ -20,6 +20,13 @@ from typing import Any
 DEFAULT_CLOUD_URL = "https://mc.kurogames.com/cloud/#/"
 DEFAULT_SETTINGS_PATH = Path("configs") / "headless_cloud.json"
 DEFAULT_KEY_FILE = Path("configs") / ".headless_cloud.key"
+VALID_TRANSPORT_MODES = ("browser", "native")
+
+
+def normalize_transport_mode(value: Any) -> str:
+    """Normalize transport_mode to 'browser' (default) or 'native'."""
+    cleaned = str(value or "").strip().lower()
+    return cleaned if cleaned in VALID_TRANSPORT_MODES else "browser"
 
 DEFAULT_MAINTENANCE_KEYWORDS = [
     "服务器维护",
@@ -51,6 +58,9 @@ DEFAULT_PLUGIN_SETTINGS: dict[str, Any] = {
         "profile_root": "cache/playwright_headless",
         "cdp_url": "",
         "login_cdp_url": "",
+        "transport_mode": "browser",  # "browser" | "native"
+        "native_sidecar_url": "",
+        "native_sidecar_token": "",
         "navigation_timeout": 60,
         "queue_timeout": 3600,
         "isolate_task_worker": True,
@@ -209,6 +219,11 @@ class PluginSettingsStore:
                 loaded = {}
         persisted = _deep_merge(DEFAULT_PLUGIN_SETTINGS, loaded if isinstance(loaded, dict) else {})
         # Decrypt stored secrets into runtime memory
+        persisted["cloud"]["transport_mode"] = normalize_transport_mode(
+            persisted["cloud"].get("transport_mode", "browser")
+        )
+        sidecar_tok = persisted["cloud"].get("native_sidecar_token", "")
+        persisted["cloud"]["native_sidecar_token"] = decrypt_secret(sidecar_tok, self.key_path)
         llm_key = persisted["llm_vision"].get("api_key", "")
         persisted["llm_vision"]["api_key"] = decrypt_secret(llm_key, self.key_path)
         tg_tok = persisted["notify"].get("telegram_bot_token", "")
@@ -238,6 +253,20 @@ class PluginSettingsStore:
             data["cloud"]["login_cdp_url"] = (env.get("OKWW_LOGIN_CDP_URL") or "").strip()
         elif "CGM_LOGIN_BROWSER_CDP_URL" in env:
             data["cloud"]["login_cdp_url"] = (env.get("CGM_LOGIN_BROWSER_CDP_URL") or "").strip()
+        if "OKWW_TRANSPORT_MODE" in env:
+            data["cloud"]["transport_mode"] = normalize_transport_mode(env.get("OKWW_TRANSPORT_MODE"))
+        elif "CGM_TRANSPORT_MODE" in env:
+            data["cloud"]["transport_mode"] = normalize_transport_mode(env.get("CGM_TRANSPORT_MODE"))
+        else:
+            data["cloud"]["transport_mode"] = normalize_transport_mode(data["cloud"].get("transport_mode"))
+        if "OKWW_NATIVE_SIDECAR_URL" in env:
+            data["cloud"]["native_sidecar_url"] = (env.get("OKWW_NATIVE_SIDECAR_URL") or "").strip()
+        elif "CGM_NATIVE_SIDECAR_URL" in env:
+            data["cloud"]["native_sidecar_url"] = (env.get("CGM_NATIVE_SIDECAR_URL") or "").strip()
+        if "OKWW_NATIVE_SIDECAR_TOKEN" in env:
+            data["cloud"]["native_sidecar_token"] = (env.get("OKWW_NATIVE_SIDECAR_TOKEN") or "").strip()
+        elif "CGM_NATIVE_SIDECAR_TOKEN" in env:
+            data["cloud"]["native_sidecar_token"] = (env.get("CGM_NATIVE_SIDECAR_TOKEN") or "").strip()
         if env.get("OKWW_PROFILE_ROOT"):
             data["cloud"]["profile_root"] = env["OKWW_PROFILE_ROOT"].strip()
         if env.get("OKWW_ACCOUNT_TAG"):
@@ -282,6 +311,9 @@ class PluginSettingsStore:
     def get_public(self) -> dict[str, Any]:
         """Return settings with sensitive keys masked for safe HTTP API display."""
         public = self.get()
+        sidecar_tok = public["cloud"].get("native_sidecar_token", "")
+        public["cloud"]["native_sidecar_token_set"] = bool(sidecar_tok)
+        public["cloud"]["native_sidecar_token"] = mask_secret(sidecar_tok)
         api_key = public["llm_vision"].get("api_key", "")
         public["llm_vision"]["api_key_set"] = bool(api_key)
         public["llm_vision"]["api_key"] = mask_secret(api_key)
@@ -294,6 +326,13 @@ class PluginSettingsStore:
         """Merge partial updates and persist with secrets encrypted (env overrides remain memory-only)."""
         cleaned = copy.deepcopy(patch)
         # Do not overwrite existing secrets when UI echoes masked placeholder back
+        if isinstance(cleaned.get("cloud"), dict):
+            incoming_sidecar_tok = cleaned["cloud"].get("native_sidecar_token")
+            if isinstance(incoming_sidecar_tok, str) and "****" in incoming_sidecar_tok:
+                cleaned["cloud"].pop("native_sidecar_token", None)
+            cleaned["cloud"].pop("native_sidecar_token_set", None)
+            if "transport_mode" in cleaned["cloud"]:
+                cleaned["cloud"]["transport_mode"] = normalize_transport_mode(cleaned["cloud"]["transport_mode"])
         if isinstance(cleaned.get("llm_vision"), dict):
             incoming_key = cleaned["llm_vision"].get("api_key")
             if isinstance(incoming_key, str) and "****" in incoming_key:
@@ -312,6 +351,12 @@ class PluginSettingsStore:
                 cleaned["cloud"].pop("cdp_url", None)
             if "OKWW_LOGIN_CDP_URL" in env or "CGM_LOGIN_BROWSER_CDP_URL" in env:
                 cleaned["cloud"].pop("login_cdp_url", None)
+            if "OKWW_TRANSPORT_MODE" in env or "CGM_TRANSPORT_MODE" in env:
+                cleaned["cloud"].pop("transport_mode", None)
+            if "OKWW_NATIVE_SIDECAR_URL" in env or "CGM_NATIVE_SIDECAR_URL" in env:
+                cleaned["cloud"].pop("native_sidecar_url", None)
+            if "OKWW_NATIVE_SIDECAR_TOKEN" in env or "CGM_NATIVE_SIDECAR_TOKEN" in env:
+                cleaned["cloud"].pop("native_sidecar_token", None)
             if env.get("OKWW_ISOLATE_TASK_WORKER") is not None:
                 cleaned["cloud"].pop("isolate_task_worker", None)
             if env.get("OKWW_PROFILE_ROOT"):
@@ -333,6 +378,9 @@ class PluginSettingsStore:
 
     def save(self) -> None:
         to_write = copy.deepcopy(self._persisted)
+        to_write["cloud"]["native_sidecar_token"] = encrypt_secret(
+            to_write["cloud"].get("native_sidecar_token", ""), self.key_path
+        )
         to_write["llm_vision"]["api_key"] = encrypt_secret(
             to_write["llm_vision"].get("api_key", ""), self.key_path
         )
@@ -429,6 +477,9 @@ def build_headless_ok_config(
     browser_cfg["account_tag"] = cloud.get("account_tag") or "default"
     browser_cfg["profile_root"] = cloud.get("profile_root") or "cache/playwright_headless"
     browser_cfg["cdp_url"] = str(cloud.get("cdp_url") or "").strip()
+    browser_cfg["transport_mode"] = normalize_transport_mode(cloud.get("transport_mode", "browser"))
+    browser_cfg["native_sidecar_url"] = str(cloud.get("native_sidecar_url") or "").strip()
+    browser_cfg["native_sidecar_token"] = str(cloud.get("native_sidecar_token") or "").strip()
     browser_cfg["navigation_timeout"] = int(cloud.get("navigation_timeout", 60))
     if cloud.get("executable_path"):
         browser_cfg["executable_path"] = cloud["executable_path"]

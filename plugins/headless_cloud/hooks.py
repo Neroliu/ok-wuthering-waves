@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 from plugins.headless_cloud import ServerMaintenanceError
 from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+from plugins.headless_cloud.native_stream import NativeStreamCaptureMethod, NativeStreamInteraction
 
 logger = logging.getLogger("headless_cloud.hooks")
 
@@ -135,7 +136,7 @@ def install_hooks(
             width, height = self_dm.browser_config.get("resolution", (1920, 1080))
             nick = self_dm.browser_config.get("nick", "云游戏 (Headless)")
             connected = False
-            if isinstance(self_dm.capture_method, HeadlessBrowserCaptureMethod):
+            if isinstance(self_dm.capture_method, (HeadlessBrowserCaptureMethod, NativeStreamCaptureMethod)):
                 connected = self_dm.capture_method.connected()
             self_dm.device_dict["browser"] = {
                 "address": self_dm.browser_config.get("url"),
@@ -155,6 +156,22 @@ def install_hooks(
                 preferred = self_dm.device_dict["browser"]
 
             if preferred and preferred.get("device") == "browser":
+                if isinstance(self_dm.capture_method, NativeStreamCaptureMethod):
+                    if not isinstance(self_dm.interaction, NativeStreamInteraction):
+                        self_dm.interaction = NativeStreamInteraction(self_dm.capture_method)
+                    else:
+                        self_dm.interaction.capture = self_dm.capture_method
+                    if not self_dm.capture_method.connected():
+                        self_dm.capture_method.start_browser()
+                    preferred["connected"] = self_dm.capture_method.connected()
+                    if notify:
+                        try:
+                            from ok.core.events import communicate
+
+                            communicate.adb_devices.emit(True)
+                        except Exception:
+                            pass
+                    return None
                 created_new = False
                 if not isinstance(self_dm.capture_method, HeadlessBrowserCaptureMethod):
                     if self_dm.capture_method is not None:
@@ -216,6 +233,15 @@ def install_hooks(
             from ok import og
 
             cm = getattr(getattr(og, "device_manager", None), "capture_method", None)
+            if isinstance(cm, NativeStreamCaptureMethod):
+                if not cm.connected():
+                    msg = "Native WeLink stream is not connected"
+                    logger.error(msg)
+                    setattr(self_sc, "_headless_last_device_error", msg)
+                    return msg
+                res = orig_check_device_error(self_sc)
+                setattr(self_sc, "_headless_last_device_error", str(res) if res else "")
+                return res
             if isinstance(cm, HeadlessBrowserCaptureMethod) and not cm.connected():
                 try:
                     cm.start_browser()
@@ -1300,7 +1326,7 @@ _CLOUD_LOBBY_TEXT_HINTS = (
 def _is_cloud_web_lobby(task_obj: Any) -> bool:
     """Return True when the headless browser has dropped from WebRTC video back to the Kuro Cloud lobby."""
     cap = _get_headless_capture(task_obj)
-    if cap is None:
+    if cap is None or getattr(cap, "is_native", False):
         return False
     connected_fn = getattr(cap, "connected", None)
     if callable(connected_fn) and not connected_fn():
@@ -1337,7 +1363,7 @@ def _handle_cloud_dom_disconnect(
     ``BaseWWTask.find_cloud_disconnect`` to HTML overlays) and during ``wait_login()`` loops.
     """
     cap = _get_headless_capture(task_obj)
-    if cap is None:
+    if cap is None or getattr(cap, "is_native", False):
         return False
     connected_fn = getattr(cap, "connected", None)
     if callable(connected_fn) and not connected_fn():
