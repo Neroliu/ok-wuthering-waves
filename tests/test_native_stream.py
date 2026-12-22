@@ -820,6 +820,9 @@ def test_kuro_http_client_welink_login_wallet_node_queue_flow():
         assert c["headers"]["x-token"] == "cloud-session-token"
 
     start_call = next(c for c in calls if c["path"] == "/GamePlay/CommonStartGame")
+    isp_call = next(c for c in calls if c["path"] == "/sdk_api/web/getIsp")
+    assert isp_call["headers"]["Origin"] == "https://mc.kurogames.com"
+    assert isp_call["headers"]["Referer"] == "https://mc.kurogames.com/cloud/"
     assert start_call["body"]["nodeList"] == ["2001021", "2001010"]
     assert start_call["body"]["payType"] == 2  # Card active -> Pay(2)
     wl_res = start_call["body"]["resourceData"]["wlResourceData"]
@@ -992,7 +995,49 @@ def test_extract_welink_dispatch_multi_isp_fallback_and_gsver_port():
     assert dispatch["gs_url"] == "ws://11.22.33.44:19100"
     assert dispatch["sdp_info"]["local"]["screen_width"] == 1280
     assert dispatch["sdp_info"]["local"]["screen_height"] == 720
+    assert dispatch["sdp_info"]["user"]["r"] == ""
     assert dispatch["is_preopen"] == 1
+
+    # getIsp returning non-200 JSON code (e.g. 500) must fall back to first lineIp,
+    # while sending required Origin/Referer headers; truthy numeric playerRole -> int user.r
+    isp_transport, isp_calls = _make_fake_kuro_transport(
+        {
+            ("POST", "/sdk_api/web/getIsp"): {
+                "code": 500,
+                "msg": "非法访问！",
+                "data": {"type": "CTCC"},
+            }
+        }
+    )
+    dispatch_err_isp = KuroCloudHttpClient.extract_welink_dispatch(
+        {
+            "providerType": 1,
+            "dispatchResult": {
+                "dispatchMsg": json.dumps(
+                    {
+                        "gsIp": json.dumps([{"type": "CMCC", "lineIp": "11.22.33.44"}, {"type": "CTCC", "lineIp": "55.66.77.88"}]),
+                        "gsVer": "5.1.0",
+                        "gsPort": 29100,
+                        "packedData": "PD2",
+                        "userId": "u2",
+                        "gsmToken": "t2",
+                        "playerRole": "2",
+                    }
+                )
+            },
+        },
+        http_request=isp_transport,
+    )
+    assert len(isp_calls) == 1
+    assert isp_calls[0]["headers"]["Origin"] == "https://mc.kurogames.com"
+    assert isp_calls[0]["headers"]["Referer"] == "https://mc.kurogames.com/cloud/"
+    assert dispatch_err_isp["gs_ip"] == "11.22.33.44"
+    assert dispatch_err_isp["sdp_info"]["user"]["r"] == 2
+    assert isinstance(dispatch_err_isp["sdp_info"]["user"]["r"], int)
+
+    # playerRole=0 / "0" coerces to "" matching live WLCG.getSDPInfo()
+    sdp_zero = KuroCloudHttpClient._build_client_sdp_info({"userId": "u", "gsmToken": "t", "playerRole": "0"})
+    assert sdp_zero["user"]["r"] == ""
 
 
 # ── 3. NativeStreamCaptureMethod + RequestLogin->OnCloudGameLogin + NativeStreamInteraction ──

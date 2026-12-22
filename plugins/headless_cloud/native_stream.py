@@ -1734,6 +1734,8 @@ class KuroCloudHttpClient:
                     f"{isp_url.rstrip('/')}/sdk_api/web/getIsp",
                     headers={
                         "Content-Type": f"multipart/form-data; boundary={boundary}",
+                        "Origin": "https://mc.kurogames.com",
+                        "Referer": "https://mc.kurogames.com/cloud/",
                         "User-Agent": DEFAULT_USER_AGENT,
                     },
                     body=body,
@@ -1741,7 +1743,7 @@ class KuroCloudHttpClient:
                 )
                 if status == 200 and raw:
                     resp = json.loads(raw.decode("utf-8", errors="replace"))
-                    if isinstance(resp, dict) and isinstance(resp.get("data"), dict):
+                    if isinstance(resp, dict) and resp.get("code") == 200 and isinstance(resp.get("data"), dict):
                         matched_type = str(resp["data"].get("type") or "").strip()
             except Exception as err:
                 logger.debug("WeLink getIsp probe failed (falling back to first lineIp): %s", err)
@@ -1767,7 +1769,12 @@ class KuroCloudHttpClient:
         gsm_token = str(merged.get("gsmToken") or merged.get("gsm_token") or "").strip()
         player_id = str(merged.get("playerId") or merged.get("player_id") or "").strip()
         player_role_raw = merged.get("playerRole") if "playerRole" in merged else merged.get("player_role")
-        player_role = "" if player_role_raw in (None, "") else str(player_role_raw)
+        player_role: int | str = ""
+        if player_role_raw not in (None, "", 0, "0", False):
+            try:
+                player_role = int(player_role_raw)
+            except (TypeError, ValueError):
+                player_role = str(player_role_raw).strip()
         return {
             "local": {
                 "v": DEFAULT_WELINK_CLIENT_VER,
