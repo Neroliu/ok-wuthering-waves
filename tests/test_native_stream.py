@@ -1496,3 +1496,22 @@ def test_hooks_skip_dom_checks_for_native_capture():
     task = _DummyTask()
     assert _is_cloud_web_lobby(task) is False
     assert _handle_cloud_dom_disconnect(task) is False
+
+
+def test_kuro_resolve_native_bitrate_env_and_clamping(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("OKWW_NATIVE_BITRATE", raising=False)
+    assert KuroCloudHttpClient._resolve_native_bitrate() == 10000
+    assert KuroCloudHttpClient._resolve_native_bitrate(8000) == 8000
+    monkeypatch.setenv("OKWW_NATIVE_BITRATE", "6000")
+    assert KuroCloudHttpClient._resolve_native_bitrate() == 6000
+    # Explicit arg overrides env
+    assert KuroCloudHttpClient._resolve_native_bitrate(12000) == 12000
+    # Out-of-range values (< 1000 or > 30000) fall back to default 10000
+    monkeypatch.setenv("OKWW_NATIVE_BITRATE", "200")
+    assert KuroCloudHttpClient._resolve_native_bitrate() == 10000
+    monkeypatch.setenv("OKWW_NATIVE_BITRATE", "99999")
+    assert KuroCloudHttpClient._resolve_native_bitrate() == 10000
+    # Invalid env falls back to default
+    monkeypatch.setenv("OKWW_NATIVE_BITRATE", "not-a-number")
+    assert KuroCloudHttpClient._resolve_native_bitrate() == 10000
+

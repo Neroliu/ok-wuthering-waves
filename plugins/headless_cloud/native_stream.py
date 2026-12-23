@@ -1500,18 +1500,33 @@ class KuroCloudHttpClient:
             return PAY_TYPE_PAY
         return PAY_TYPE_FREE
 
+    @staticmethod
+    def _resolve_native_bitrate(bit_rate: int | None = None) -> int:
+        if bit_rate is not None:
+            return int(bit_rate)
+        raw = str(os.environ.get("OKWW_NATIVE_BITRATE", "") or "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                if 1000 <= val <= 30000:
+                    return val
+            except ValueError:
+                pass
+        return 10000
+
     def build_wl_resource_data(
         self,
         *,
         width: int = 1920,
         height: int = 1080,
         fps: int = 60,
-        bit_rate: int = 10000,
+        bit_rate: int | None = None,
     ) -> dict[str, Any]:
         """Build exact ``resourceData.wlResourceData`` matching live ``Ap.getStartGameParams()``."""
         w = int(width)
         h = int(height)
         f = int(fps)
+        effective_bitrate = self._resolve_native_bitrate(bit_rate)
         cmd_line = (
             f"-CloudGamePlatform=Windows -fps={f} -Dpi=96 "
             f"-DeviceScreenResolution={w}x{h} -Device=Windows -SkipSplash -IsWeb=1"
@@ -1531,7 +1546,7 @@ class KuroCloudHttpClient:
             "tenantKey": DEFAULT_WELINK_TENANT_KEY,
             "gameId": DEFAULT_WELINK_GAME_ID,
             "resolution": f"{w}x{h}",
-            "bitRate": int(bit_rate),
+            "bitRate": effective_bitrate,
             "fps": f,
             "codecType": DEFAULT_WELINK_CODEC_H264,
             "version": "v1.0",
