@@ -1828,14 +1828,6 @@ msgstr "アカウントごとにタスクを設定します。無効の場合は
 msgid "Edit account order, enabled accounts, tasks and task settings."
 msgstr "アカウントの順序、有効状態、実行タスクとタスク設定を編集します。"
 
-msgid "Rahai Blocks (Score Mode)"
-msgstr "ラハイロブロック（スコアモード）"
-
-msgid ""
-"Open the score board before starting. Keep the PC game in the foreground "
-"while the task plays."
-msgstr "開始前にスコアモードの盤面を開き、実行中はPC版ゲームを最前面にしてください。"
-
 #: src/task/CultivationTask.py
 msgid "Combat exceeded {seconds} seconds. Stopped. Check the team and retry."
 msgstr "戦闘が{seconds}秒を超えました。停止しました。チームを確認して再試行してください。"
@@ -2223,3 +2215,42 @@ msgstr "クラウドゲームを有効にする"
 
 msgid "Turn off to remove the browser from the device list. Restart OK-WW to apply."
 msgstr "オフにするとデバイス一覧からブラウザーが削除されます。設定を反映するには OK-WW を再起動してください。"
+
+msgid "Alternate Substats"
+msgstr "代替サブステータス"
+
+msgid "Optional second group. Either group must meet the same rules on its own."
+msgstr "任意の第2グループです。どちらかのグループが単独で同じ条件を満たせば残します。"
+
+msgid "The map opened instead of the challenge. Check the cultivation target."
+msgstr "挑戦画面ではなくマップが開きました。育成目標を確認してください。"
+
+msgid "Battle Pass page not detected. Skipping rewards."
+msgstr "先駆ラジオの画面を確認できないため、報酬の受け取りをスキップします。"
+
+msgid "Daily tasks finished. Battle Pass rewards skipped because the page was not detected."
+msgstr "デイリー任務が終了しました。先駆ラジオの画面を確認できなかったため、報酬の受け取りをスキップしました。"
+
+msgid "Could not verify the Rechallenge button. Stopped."
+msgstr "再挑戦ボタンを確認できなかったため停止しました。"
+
+msgid "Rechallenge did not finish loading. Stopped."
+msgstr "再挑戦の読み込みが完了しなかったため停止しました。"
+
+msgid "Hide System Cursor"
+msgstr "システムカーソルを非表示にする"
+
+msgid "Middle Click Without Moving"
+msgstr "カーソルを動かさずに中クリック"
+
+msgid "Hide the pointer over the cloud game until you switch devices or disable this option."
+msgstr "クラウドゲームの画面でカーソルを隠します。デバイスを切り替えるか、この設定をオフにすると再表示されます。"
+
+msgid "Keep the pointer in place when centering the camera in cloud games."
+msgstr "クラウドゲームでカメラを正面に戻すときにカーソルを動かしません。"
+
+msgid "Claim Version Rewards"
+msgstr "バージョン報酬を受け取る"
+
+msgid "Check event gifts and collect all mail attachments at the start of each run."
+msgstr "デイリータスクの開始時に毎回、ログインボーナスなどのイベント報酬を確認し、メールの添付品をすべて受け取ります。"

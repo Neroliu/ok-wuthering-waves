@@ -161,6 +161,8 @@ cloud_config_option = ConfigOption('Cloud Game', {
     'Enable Cloud Game': True,
     'Compat Mode': False,
     'Screen Resolution': '1920x1080',
+    'Hide System Cursor': True,
+    'Middle Click Without Moving': True,
 }, config_type={
     'Screen Resolution': {
         'type': 'drop_down',
@@ -170,6 +172,8 @@ cloud_config_option = ConfigOption('Cloud Game', {
     'Enable Cloud Game': 'Turn off to remove the browser from the device list. Restart OK-WW to apply.',
     'Compat Mode': 'Limit cloud ESC presses to 5 per 10 seconds and 3 per 15 seconds while returning to the main screen.',
     'Screen Resolution': 'Browser viewport size. Restart OK-WW to apply.',
+    'Hide System Cursor': 'Hide the pointer over the cloud game until you switch devices or disable this option.',
+    'Middle Click Without Moving': 'Keep the pointer in place when centering the camera in cloud games.',
 })
 
 config = {
@@ -305,8 +309,6 @@ config = {
         ["src.task.DailyTask", "DailyTask"],
         # Listed only until the hard-coded codes expire.
         *([["src.task.RedeemCodeTask", "RedeemCodeTask"]] if codes_active() else []),
-        ["src.task.GalGameTask", "GalGameTask"],
-        ["src.task.RahaiBlocksTask", "RahaiBlocksTask"],
         ["src.task.FarmEchoTask", "FarmEchoTask"],
         ["src.task.NightmareNestTask", "NightmareNestTask"],
         ["src.task.TacetTask", "TacetTask"],

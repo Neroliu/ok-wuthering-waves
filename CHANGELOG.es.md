@@ -2,6 +2,40 @@
 
 El historial comienza en v3.0.0.
 
+## v4.0.1 (2026-12-23)
+- Cuando su único compañero es un sanador, Aemeath ahora permanece en el campo y ataca tanto si activa su habilidad de Intro como si no.
+- Se corrigió un fallo que podía cerrar la aplicación al reiniciar Windows Graphics Capture (WGC).
+
+## v4.0.0 (2026-12-23)
+- La Tarea Diaria cierra el aviso de recompensa gratuita con «Confirmar» y comprueba que se haya vuelto al pase de batalla antes de continuar. La vía de pago permanece bloqueada.
+
+## v3.8.39 (2026-12-22)
+- El combate automático reconoce a Anna y usa su rotación de apoyo de Fusión.
+- El inicio de sesión espera a que terminen las actualizaciones largas y se reanuda cuando el juego se reinicia, sin abrir una segunda instancia.
+- Al iniciar cada Tarea Diaria se comprueban los regalos de inicio de sesión y se recogen los adjuntos del correo. Puedes desactivar «Reclamar recompensas de versión», que viene activado de forma predeterminada.
+- Se eliminaron las tareas de los eventos ya finalizados GalGame y Rahai Blocks de la versión 3.8.
+
+## v3.8.38 (2026-12-22)
+- Al obtener Ecos del Explorador sin nombre en el desafío de F2, la tarea confirma el reintento y espera a que aparezca el jefe antes de acercarse. Si la arena sigue vacía, se detiene.
+- En el navegador del juego en la nube se oculta el cursor sobre el juego y ya no se mueve al centrar la cámara. Puedes desactivar cada opción por separado en los ajustes del juego en la nube.
+- Se añadió un módulo para transferir la configuración local con copias de seguridad. Exportar e importar los datos de inicio de sesión del navegador requiere permisos independientes. Aún no hay un botón en la interfaz.
+
+## v3.8.37 (2026-12-21)
+- La ventana del navegador del juego en la nube se ajusta una vez para compensar los bordes y la barra de herramientas. Después puedes cambiar su tamaño manualmente.
+- En el navegador, las tareas diarias comprueban el título y el nivel del pase de batalla para evitar que la barra de experiencia impida recoger las recompensas.
+- Al obtener materiales de Resonadores en chino simplificado, si no se pueden leer los detalles de la recompensa, se comprueban las existencias en la página de objetivos de desarrollo. La tarea se detiene si no se puede confirmar el aumento.
+
+## v3.8.36 (2026-12-20)
+- Al cambiar el atributo principal de los Ecos en el juego en chino simplificado, OK-WW distingue la probabilidad de crítico del daño crítico y se detiene si no puede verificar la selección.
+- En el navegador, las tareas diarias abren el pase de batalla desde el terminal y omiten la recogida de recompensas si no se puede verificar la página.
+
+## v3.8.35 (2026-12-19)
+- Al iniciar en la nube se comprueba el tamaño de la página aunque la ventana sea más pequeña. En PC se busca un proceso o una ventana del juego antes de volver a iniciarlo.
+- La obtención de materiales sigue la fila seleccionada, comprueba los intentos semanales y se detiene si se abre el mapa en lugar del desafío.
+- La mejora de Ecos admite un segundo grupo opcional de atributos secundarios. Basta con que un grupo cumpla los requisitos por sí solo. Se conserva la configuración anterior.
+- Las tareas diarias avisan si se omite la recogida de recompensas porque no se detectó la página del pase de batalla.
+- Al obtener Ecos de coste 4, se espera durante reconexiones breves y se comprueban la instancia y el botón de repetir el desafío antes de reintentar.
+
 ## v3.8.34 (2026-12-18)
 - Tras revivir, OK-WW espera a volver al mundo abierto antes de buscar un punto de teletransporte para curarse. Si el mapa no se abre, vuelve a intentarlo una vez desde la guía.
 - En los nidos de pesadilla se limitan los combates repetidos tras la recogida, los teletransportes de regreso y las visitas sin progreso. Al alcanzar el límite, se omite ese nido durante el resto de la sesión.

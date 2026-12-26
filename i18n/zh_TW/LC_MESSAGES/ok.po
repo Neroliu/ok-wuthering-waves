@@ -1956,14 +1956,6 @@ msgstr "為每個帳號分別設定任務。關閉時執行原有多帳號每日
 msgid "Edit account order, enabled accounts, tasks and task settings."
 msgstr "編輯帳號順序、啟用狀態、執行任務及任務設定。"
 
-msgid "Rahai Blocks (Score Mode)"
-msgstr "拉海洛方塊（積分模式）"
-
-msgid ""
-"Open the score board before starting. Keep the PC game in the foreground "
-"while the task plays."
-msgstr "啟動前開啟積分棋盤。執行時請讓電腦版遊戲保持在前景。"
-
 #: src/task/CultivationTask.py
 msgid "Combat exceeded {seconds} seconds. Stopped. Check the team and retry."
 msgstr "戰鬥超過 {seconds} 秒。已停止，請檢查隊伍後重試。"
@@ -2351,3 +2343,42 @@ msgstr "啟用雲端遊戲"
 
 msgid "Turn off to remove the browser from the device list. Restart OK-WW to apply."
 msgstr "關閉後，裝置清單將不再顯示瀏覽器。重新啟動 OK-WW 後生效。"
+
+msgid "Alternate Substats"
+msgstr "備選有效詞條"
+
+msgid "Optional second group. Either group must meet the same rules on its own."
+msgstr "可選的第二組有效詞條。兩組分別判斷，任一組達標即可保留。"
+
+msgid "The map opened instead of the challenge. Check the cultivation target."
+msgstr "開啟了地圖，未進入挑戰。請檢查培養目標。"
+
+msgid "Battle Pass page not detected. Skipping rewards."
+msgstr "未辨識到先約電台頁面，跳過獎勵領取。"
+
+msgid "Daily tasks finished. Battle Pass rewards skipped because the page was not detected."
+msgstr "每日任務已結束。未辨識到先約電台頁面，已跳過獎勵領取。"
+
+msgid "Could not verify the Rechallenge button. Stopped."
+msgstr "未能確認「重新挑戰」按鈕，已停止。"
+
+msgid "Rechallenge did not finish loading. Stopped."
+msgstr "重新挑戰載入逾時，已停止。"
+
+msgid "Hide System Cursor"
+msgstr "隱藏系統游標"
+
+msgid "Middle Click Without Moving"
+msgstr "原地按下中鍵"
+
+msgid "Hide the pointer over the cloud game until you switch devices or disable this option."
+msgstr "在雲端遊戲頁面隱藏游標。切換裝置或關閉此選項後恢復顯示。"
+
+msgid "Keep the pointer in place when centering the camera in cloud games."
+msgstr "在雲端遊戲中重設視角時，保持滑鼠游標位置不變。"
+
+msgid "Claim Version Rewards"
+msgstr "領取版本獎勵"
+
+msgid "Check event gifts and collect all mail attachments at the start of each run."
+msgstr "每次開始日常任務時，檢查並領取簽到等活動贈禮和全部郵件附件。"

@@ -1785,16 +1785,6 @@ msgid "Edit account order, enabled accounts, tasks and task settings."
 msgstr ""
 "Edita el orden de las cuentas, su activación, las tareas y sus ajustes."
 
-msgid "Rahai Blocks (Score Mode)"
-msgstr "Bloques de Rahai (modo de puntuación)"
-
-msgid ""
-"Open the score board before starting. Keep the PC game in the foreground "
-"while the task plays."
-msgstr ""
-"Abre el tablero de puntuación antes de empezar. Mantén el juego de PC en "
-"primer plano durante la tarea."
-
 #: src/task/CultivationTask.py
 msgid "Combat exceeded {seconds} seconds. Stopped. Check the team and retry."
 msgstr "Combate superior a {seconds} segundos. Detenido. Revisa el equipo y vuelve a intentarlo."
@@ -2203,3 +2193,42 @@ msgstr "Activar el juego en la nube"
 
 msgid "Turn off to remove the browser from the device list. Restart OK-WW to apply."
 msgstr "Desactiva esta opción para quitar el navegador de la lista de dispositivos. Reinicia OK-WW para aplicar el cambio."
+
+msgid "Alternate Substats"
+msgstr "Atributos secundarios alternativos"
+
+msgid "Optional second group. Either group must meet the same rules on its own."
+msgstr "Segundo grupo opcional. Se conserva si cualquiera de los grupos cumple por sí solo los mismos requisitos."
+
+msgid "The map opened instead of the challenge. Check the cultivation target."
+msgstr "Se abrió el mapa en lugar del desafío. Revisa el objetivo de desarrollo."
+
+msgid "Battle Pass page not detected. Skipping rewards."
+msgstr "No se detectó la página del pase de batalla. Se omitirá la recogida de recompensas."
+
+msgid "Daily tasks finished. Battle Pass rewards skipped because the page was not detected."
+msgstr "Tareas diarias finalizadas. Se omitieron las recompensas del pase de batalla porque no se detectó la página."
+
+msgid "Could not verify the Rechallenge button. Stopped."
+msgstr "No se pudo verificar el botón para volver a desafiar. Tarea detenida."
+
+msgid "Rechallenge did not finish loading. Stopped."
+msgstr "La carga del nuevo desafío tardó demasiado. Tarea detenida."
+
+msgid "Hide System Cursor"
+msgstr "Ocultar el cursor del sistema"
+
+msgid "Middle Click Without Moving"
+msgstr "Clic central sin mover el cursor"
+
+msgid "Hide the pointer over the cloud game until you switch devices or disable this option."
+msgstr "Oculta el cursor en el juego en la nube hasta que cambies de dispositivo o desactives esta opción."
+
+msgid "Keep the pointer in place when centering the camera in cloud games."
+msgstr "Mantiene el cursor en su sitio al centrar la cámara en el juego en la nube."
+
+msgid "Claim Version Rewards"
+msgstr "Reclamar recompensas de versión"
+
+msgid "Check event gifts and collect all mail attachments at the start of each run."
+msgstr "Al iniciar cada tarea diaria, busca regalos de eventos y recoge todos los adjuntos del correo."

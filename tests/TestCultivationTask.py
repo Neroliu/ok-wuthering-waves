@@ -240,6 +240,70 @@ class TestCultivationTask(unittest.TestCase):
 
         self.task.click.assert_not_called()
 
+    def prepare_weekly_entry(self, weekly=3):
+        self.task.teleport_timeout = 100
+        self.task.read_target_row = Mock(return_value=MaterialRow('技能升级材料', 0.32, [], weekly))
+        self.task.find_one = Mock(return_value=None)
+        self.task.wait_feature = Mock(return_value=True)
+        self.task.click_team_challenge = Mock()
+        self.task.wait_in_team_and_world = Mock()
+        self.task.claim_reward = Mock()
+        self.task.goals = [MaterialGoal('忆中沉金', 12, 26, '技能升级材料', 3)]
+        del self.task.enter_challenge
+        return Box(1700, 330, 60, 25, name='直接挑战')
+
+    def test_shifted_weekly_row_opens_detail_then_team(self):
+        button = self.prepare_weekly_entry()
+        solo = Box(1520, 980, 60, 25, name='单人挑战')
+        self.task.ocr.side_effect = [[button], [solo]]
+        self.task.enter_challenge('技能升级材料')
+        _, top, _, bottom = self.task.ocr.call_args_list[0].args
+        self.assertLess(top, 0.32)
+        self.assertLess(bottom, 0.5)
+        self.assertEqual([call(button, after_sleep=1), call(solo, after_sleep=1)], self.task.click.call_args_list)
+        self.task.click_team_challenge.assert_called_once()
+
+    def test_detail_without_team_stops_after_one_solo_click(self):
+        button = self.prepare_weekly_entry()
+        solo = Box(1520, 980, 60, 25, name='单人挑战')
+        self.task.ocr.side_effect = [[button], [solo]]
+        self.task.wait_feature.return_value = None
+        with self.assertRaises(CultivationError):
+            self.task.farm(71)
+        self.assertEqual([call(button, after_sleep=1), call(solo, after_sleep=1)], self.task.click.call_args_list)
+        self.task.click_team_challenge.assert_not_called()
+        self.task.claim_reward.assert_not_called()
+
+    def test_direct_team_does_not_click_solo(self):
+        button = self.prepare_weekly_entry()
+        self.task.find_one.return_value = True
+        self.task.ocr.return_value = [button]
+        self.task.enter_challenge('技能升级材料')
+        self.task.click.assert_called_once_with(button, after_sleep=1)
+        self.task.click_team_challenge.assert_called_once()
+
+    def test_map_or_unknown_page_stops_before_combat_or_claim(self):
+        button = self.prepare_weekly_entry()
+        for labels in (['切换地图'], [], ['单人挑战', '单人挑战']):
+            with self.subTest(labels=labels):
+                self.task.click.reset_mock()
+                self.task.ocr.side_effect = [[button], [Box(0, 0, 60, 25, name=text) for text in labels]]
+                with self.assertRaises(CultivationError):
+                    self.task.farm(71)
+                self.task.click.assert_called_once_with(button, after_sleep=1)
+                self.task.click_team_challenge.assert_not_called()
+                self.task.claim_reward.assert_not_called()
+                self.task.combat_once.assert_not_called()
+
+    def test_weekly_entry_rechecks_quota_and_requires_unique_row_button(self):
+        button = self.prepare_weekly_entry()
+        for quota, buttons in ((None, [button]), (0, [button]), (3, []), (3, [button, button])):
+            self.task.read_target_row.return_value.weekly_left = quota
+            self.task.ocr.return_value = buttons
+            with self.assertRaises(CultivationError):
+                self.task.enter_challenge('技能升级材料')
+        self.task.click.assert_not_called()
+
     def test_read_goals_skips_disabled_material_row(self):
         self.task.config['Skill Materials'] = False
         rows = {'共鸣者突破材料': MaterialRow(
@@ -301,10 +365,89 @@ class TestCultivationTask(unittest.TestCase):
 
         self.assertEqual([('突破甲', 43), ('技能乙', 0)], [(g.name, g.missing) for g in goals])
 
+    def prepare_reward(self, amounts=(5, 4)):
+        self.task._executor = Mock()
+        self.task._executor.method.width = 1920
+        self.task._executor.method.height = 1080
+        self.task.screenshot = Mock()
+        self.task.goals = [MaterialGoal('赝仙的嗟叹', 35, 46, '共鸣者突破材料')]
+        self.task.claim_reward = Mock(side_effect=[123, 63])
+        self.task.read_remaining_stamina = Mock(side_effect=[63, 3])
+        self.task.leave_challenge = Mock()
+
+        def read(x, y, right, bottom):
+            if y < 0.4:
+                return []
+            amount = amounts[self.task.claim_reward.call_count - 1]
+            centers = (484, 650, 812, 1006, 1174, 1345, 1512)
+            values = (450, 180, 9600, 4, amount, 4, 3)
+            slots = [Box(cx - 15, 600, 30, 24, name=f'x{n}') for cx, n in zip(centers, values)]
+            return slots if 0.53 <= y and bottom <= 0.61 else slots[:4]
+
+        self.task.ocr.side_effect = read
+
+    def test_missing_detail_rechecks_real_stock_before_resuming(self):
+        self.prepare_reward()
+        self.task.read_goals = Mock(side_effect=[
+            [MaterialGoal('赝仙的嗟叹', count, 46, '共鸣者突破材料')] for count in (40, 44)])
+        events = Mock()
+        events.attach_mock(self.task.click, 'click')
+        events.attach_mock(self.task.screenshot, 'screenshot')
+        self.task.farm(123)
+        self.assertEqual(44, self.task.goals[0].owned)
+        self.assertEqual(2, self.task.enter_challenge.call_count)
+        self.assertEqual(2, self.task.claim_reward.call_count)
+        self.task.restart_challenge.assert_not_called()
+        self.assertEqual(120, self.task.info['used stamina'])
+        self.assertEqual([call.click(0.5878, 0.526, name='奖励槽5', after_sleep=0.4),
+                          call.screenshot('cultivation_reward_detail'),
+                          call.click(0.5, 0.94, after_sleep=0.3)], events.mock_calls[:3])
+
+    def test_unconfirmed_stock_never_allows_another_claim(self):
+        for goals in ([], [MaterialGoal('其他材料', 40, 46, '共鸣者突破材料')],
+                      [MaterialGoal('赝仙的嗟叹', 35, 46, '共鸣者突破材料')],
+                      [MaterialGoal('赝仙的嗟叹', 39, 46, '共鸣者突破材料')],
+                      [MaterialGoal('赝仙的嗟叹', 40, 47, '共鸣者突破材料')]):
+            with self.subTest(goals=goals):
+                self.prepare_reward()
+                self.task.read_goals = Mock(return_value=goals)
+                with self.assertRaises(CultivationError):
+                    self.task.farm(123)
+                self.task.claim_reward.assert_called_once()
+                self.task.restart_challenge.assert_not_called()
+                self.assertEqual(35, self.task.goals[0].owned)
+
+    def test_unreadable_row_never_clicks_a_guessed_slot(self):
+        self.prepare_reward()
+        self.task.ocr.side_effect = None
+        self.task.ocr.return_value = [Box(470, 600, 30, 24, name='x450')] * 5
+        with self.assertRaises(CultivationError):
+            self.task.farm(123)
+        self.task.click.assert_not_called()
+        self.task.claim_reward.assert_called_once()
+        self.task.restart_challenge.assert_not_called()
+
+    def test_detail_increase_must_match_reward(self):
+        self.prepare_reward()
+        self.task.read_item_detail = Mock(return_value=('赝仙的嗟叹', 39))
+        with self.assertRaises(CultivationError):
+            self.task.farm(123)
+        self.task.claim_reward.assert_called_once()
+        self.task.restart_challenge.assert_not_called()
+        self.assertEqual(35, self.task.goals[0].owned)
+
+    def test_confirmed_detail_keeps_continuous_challenge(self):
+        self.prepare_reward()
+        self.task.read_item_detail = Mock(side_effect=[('赝仙的嗟叹', n) for n in (40, 40, 44, 44)])
+        self.task.farm(123)
+        self.task.restart_challenge.assert_called_once()
+        self.task.leave_challenge.assert_not_called()
+        self.assertEqual(44, self.task.goals[0].owned)
+
     def test_read_reward_inventory_rejects_other_material(self):
         self.task.goals = [MaterialGoal('甲', 0, 5, '共鸣者突破材料')]
-        self.task.ocr = Mock(return_value=[
-            Box(100 + index * 170, 500, 80, 40, name='×1') for index in range(6)])
+        self.task.read_reward_slot = Mock(return_value=(0.5878, 5))
+        self.task.screenshot = Mock()
         self.task.read_item_detail = Mock(return_value=('乙', 9))
 
         with self.assertRaisesRegex(CultivationError, 'not a target material'):
@@ -406,9 +549,10 @@ class TestCultivationTask(unittest.TestCase):
 class TestDailyCultivationTarget(unittest.TestCase):
 
     def make_daily(self, nightmare_enabled=True, used=0, ready=False):
-        from src.task.DailyTask import CULTIVATION_TARGET, DailyTask
+        from src.task.DailyTask import CLAIM_VERSION_REWARDS, CULTIVATION_TARGET, DailyTask
         daily = DailyTask.__new__(DailyTask)
-        daily.config = {'Which to Farm': CULTIVATION_TARGET, 'Farm Nightmare Nest for Daily Echo': True,
+        daily.config = {CLAIM_VERSION_REWARDS: False, 'Which to Farm': CULTIVATION_TARGET,
+                        'Farm Nightmare Nest for Daily Echo': True,
                         'Additional Tasks to Run After Daily Task': []}
         daily.tr = str
         daily.support_tasks = ["Tacet Suppression", "Forgery Challenge", "Simulation Challenge", CULTIVATION_TARGET]
@@ -432,6 +576,16 @@ class TestDailyCultivationTarget(unittest.TestCase):
         with patch.object(WWOneTimeTask, 'run', lambda self: None), \
                 patch('src.task.DailyTask.DailyTask.logged_in', new_callable=PropertyMock, create=True):
             daily.run()
+
+    def test_skipped_pass_still_runs_remaining_tasks_and_reports_skip(self):
+        daily, _, _, _ = self.make_daily()
+        daily.claim_battle_pass.return_value = False
+        daily.log_warning = Mock()
+        self.run_daily(daily)
+        daily.run_additional_tasks.assert_called_once()
+        daily.log_warning.assert_called_once()
+        self.assertIn('skipped', daily.log_warning.call_args.args[0])
+        self.assertNotIn(call('Daily Task Completed', notify=True), daily.log_info.call_args_list)
 
     def test_daily_runs_cultivation_and_skips_separate_daily_echo_nest(self):
         daily, cultivation, tacet, nightmare = self.make_daily(used=30)
