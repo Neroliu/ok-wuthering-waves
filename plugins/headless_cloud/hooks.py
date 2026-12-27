@@ -470,6 +470,79 @@ def install_hooks(
 
         orig_walk_to_treasure = _ORIGINALS.get((BaseWWTask, "walk_to_treasure"), BaseWWTask.walk_to_treasure)
 
+        def _run_orig_walk_to_treasure_cloud_safe(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            """Prevent cloud stop-inertia overshoot during walk_to_treasure's post-walk_to_box walk_until_f.
+
+            Upstream walk_to_treasure() calls walk_until_f(time_out=2, backward_time=0) right after
+            do_walk_to_box() already stopped on pick_up_f. Under cloud stream latency, 0.3s stop
+            inertia drifts the character 1 step past the flower; backward_time=0 then sprints
+            forward ('w') for 2s away from the flower. Upgrading backward_time=0 -> 1.5 lets
+            walk_until_f() check F first (no movement if on F) and otherwise step back onto the
+            flower in ~0.3s instead of running away from it.
+            """
+            is_browser = getattr(self_task, "is_browser", None)
+            if not (callable(is_browser) and is_browser()):
+                return orig_walk_to_treasure(self_task, *args, **kwargs)
+            orig_inst_dict = getattr(self_task, "__dict__", None)
+            had_own = isinstance(orig_inst_dict, dict) and "walk_until_f" in orig_inst_dict
+            prev_own = orig_inst_dict.get("walk_until_f") if had_own else None
+            bound_walk_until_f = getattr(self_task, "walk_until_f", None)
+            if not callable(bound_walk_until_f) or not isinstance(orig_inst_dict, dict):
+                return orig_walk_to_treasure(self_task, *args, **kwargs)
+
+            def _inertia_safe_walk_until_f(
+                direction: str = "w",
+                time_out: float = 1,
+                raise_if_not_found: bool = True,
+                backward_time: float = 0,
+                *w_args: Any,
+                **w_kwargs: Any,
+            ) -> Any:
+                if direction == "w" and (backward_time is None or float(backward_time) <= 0):
+                    backward_time = 1.5
+                return bound_walk_until_f(
+                    direction=direction,
+                    time_out=time_out,
+                    raise_if_not_found=raise_if_not_found,
+                    backward_time=backward_time,
+                    *w_args,
+                    **w_kwargs,
+                )
+
+            orig_inst_dict["walk_until_f"] = _inertia_safe_walk_until_f
+            try:
+                return orig_walk_to_treasure(self_task, *args, **kwargs)
+            finally:
+                if had_own:
+                    orig_inst_dict["walk_until_f"] = prev_own
+                else:
+                    orig_inst_dict.pop("walk_until_f", None)
+
+        def _try_backward_f_recovery(self_task: Any) -> bool:
+            walk_until_f = getattr(self_task, "walk_until_f", None)
+            recovered = False
+            if callable(walk_until_f):
+                try:
+                    recovered = bool(
+                        walk_until_f(
+                            direction="w",
+                            time_out=2,
+                            backward_time=1.8,
+                            raise_if_not_found=False,
+                        )
+                    )
+                except Exception as rec_err:
+                    if _is_unrecoverable_task_error(rec_err):
+                        raise
+                    logger.debug("walk_to_treasure backward recovery error: %s", rec_err)
+            _refresh_task_frame(self_task)
+            if recovered or _task_has_claim_stamina(self_task):
+                sleep_fn = getattr(self_task, "sleep", None)
+                if callable(sleep_fn):
+                    sleep_fn(0.5)
+                return True
+            return False
+
         def _claim_aware_walk_to_treasure(self_task: Any, *args: Any, **kwargs: Any) -> Any:
             _refresh_task_frame(self_task)
             if _task_has_claim_stamina(self_task):
@@ -477,7 +550,7 @@ def install_hooks(
                 _task_log_info(self_task, "claim stamina dialog already open, skipping walk_to_treasure")
                 return None
             try:
-                return orig_walk_to_treasure(self_task, *args, **kwargs)
+                return _run_orig_walk_to_treasure_cloud_safe(self_task, *args, **kwargs)
             except Exception as err:
                 if _is_unrecoverable_task_error(err):
                     raise
@@ -490,7 +563,7 @@ def install_hooks(
                     _task_log_info(self_task, "claim stamina dialog already open after walk_to_treasure, continuing")
                     return None
                 # Recover from cloud-stream overshoot where do_walk_to_box found F, then
-                # walk_until_f(time_out=2, backward_time=0) walked past the flower and raised CannotFindException.
+                # walk_until_f walked past the flower and raised CannotFindException.
                 if type(err).__name__ == "CannotFindException":
                     logger.warning(
                         "walk_to_treasure raised %s (%s); stepping backward to recover F prompt.",
@@ -498,31 +571,11 @@ def install_hooks(
                         err,
                     )
                     _task_log_info(self_task, "walk_to_treasure overshot F; backing up to recover")
-                    walk_until_f = getattr(self_task, "walk_until_f", None)
-                    recovered = False
-                    if callable(walk_until_f):
-                        try:
-                            recovered = bool(
-                                walk_until_f(
-                                    direction="w",
-                                    time_out=2,
-                                    backward_time=1.8,
-                                    raise_if_not_found=False,
-                                )
-                            )
-                        except Exception as rec_err:
-                            if _is_unrecoverable_task_error(rec_err):
-                                raise
-                            logger.debug("walk_to_treasure backward recovery error: %s", rec_err)
-                    _refresh_task_frame(self_task)
-                    if recovered or _task_has_claim_stamina(self_task):
-                        sleep_fn = getattr(self_task, "sleep", None)
-                        if callable(sleep_fn):
-                            sleep_fn(0.5)
+                    if _try_backward_f_recovery(self_task):
                         return None
                     # One final full retry after stepping back so treasure_icon is back in front
                     try:
-                        return orig_walk_to_treasure(self_task, *args, **kwargs)
+                        return _run_orig_walk_to_treasure_cloud_safe(self_task, *args, **kwargs)
                     except Exception as retry_err:
                         if _is_unrecoverable_task_error(retry_err):
                             raise
@@ -545,12 +598,14 @@ def install_hooks(
                     _task_log_info(self_task, "walk_to_treasure stalled; re-orienting camera and retrying once")
                     _reorient_toward_treasure(self_task)
                     try:
-                        return orig_walk_to_treasure(self_task, *args, **kwargs)
+                        return _run_orig_walk_to_treasure_cloud_safe(self_task, *args, **kwargs)
                     except Exception as retry_err:
                         if _is_unrecoverable_task_error(retry_err):
                             raise
                         _refresh_task_frame(self_task)
                         if _task_has_claim_stamina(self_task):
+                            return None
+                        if type(retry_err).__name__ == "CannotFindException" and _try_backward_f_recovery(self_task):
                             return None
                         raise
                 raise
@@ -567,10 +622,19 @@ def install_hooks(
 
         orig_open_f2_book = _ORIGINALS.get((BaseWWTask, "openF2Book"), BaseWWTask.openF2Book)
 
-        def _cloud_safe_open_f2_book(self_task: Any, feature: str = "gray_book_all_monsters") -> Any:
+        def _cloud_safe_open_f2_book(
+            self_task: Any,
+            feature: str = "gray_book_all_monsters",
+            *args: Any,
+            select_tab: bool = True,
+            **kwargs: Any,
+        ) -> Any:
             is_browser = getattr(self_task, "is_browser", None)
             if not (callable(is_browser) and is_browser()):
-                return orig_open_f2_book(self_task, feature)
+                try:
+                    return orig_open_f2_book(self_task, feature, *args, select_tab=select_tab, **kwargs)
+                except TypeError:
+                    return orig_open_f2_book(self_task, feature, *args, **kwargs)
 
             if hasattr(self_task, "reset_to_false"):
                 self_task.reset_to_false("opening book")
@@ -640,7 +704,8 @@ def install_hooks(
                 self_task.log_error(msg, notify=True)
                 raise Exception(msg)
             self_task.sleep(2)
-            self_task.click_box(gray_book_boss, after_sleep=1.5)
+            if select_tab:
+                self_task.click_box(gray_book_boss, after_sleep=1.5)
             return gray_book_boss
 
         _patch(BaseWWTask, "openF2Book", _cloud_safe_open_f2_book)

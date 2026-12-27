@@ -5715,6 +5715,134 @@ class TestGardenTaskEnhance(unittest.TestCase):
         finally:
             hooks.uninstall_hooks()
 
+    def test_open_f2_book_accepts_select_tab_and_walk_to_treasure_inertia_guard(self):
+        """Hook #7 accepts select_tab=False (revive_action) and Hook #6 prevents forward overshoot."""
+        import types
+        from ok import CannotFindException, WaitFailedException
+        from src.task.BaseWWTask import BaseWWTask
+        from plugins.headless_cloud import hooks
+
+        hooks.install_hooks()
+        try:
+            # 1. openF2Book(..., select_tab=False) in browser mode must not raise TypeError or click tab
+            class _FakeBookTask(BaseWWTask):
+                def __init__(self):
+                    self.clicked_boxes = []
+                    self.key_config = {"Guidebook Key": "f2"}
+
+                def is_browser(self):
+                    return True
+
+                def ensure_main(self):
+                    pass
+
+                def log_info(self, msg):
+                    pass
+
+                def log_error(self, msg, notify=False):
+                    pass
+
+                def tr(self, s):
+                    return s
+
+                def in_team_and_world(self):
+                    return False
+
+                def send_key(self, *a, **kw):
+                    pass
+
+                def sleep(self, sec):
+                    pass
+
+                def wait_book(self, feature):
+                    return types.SimpleNamespace(name=feature)
+
+                def click_box(self, box, after_sleep=0):
+                    self.clicked_boxes.append(box.name)
+
+            t_no_select = _FakeBookTask()
+            res = t_no_select.openF2Book("gray_book_all_monsters", select_tab=False)
+            self.assertEqual(res.name, "gray_book_all_monsters")
+            self.assertEqual(t_no_select.clicked_boxes, [])
+
+            t_select = _FakeBookTask()
+            res2 = t_select.openF2Book("gray_book_boss", select_tab=True)
+            self.assertEqual(res2.name, "gray_book_boss")
+            self.assertEqual(t_select.clicked_boxes, ["gray_book_boss"])
+
+            # 2. walk_to_treasure upgrades backward_time=0 -> 1.5 during cloud mode and recovers
+            #    WaitFailedException -> CannotFindException retry via backward walk_until_f.
+            walk_calls = []
+            attempt = {"n": 0}
+
+            class _FakeTreasureTask(BaseWWTask):
+                width = 1920
+
+                def __init__(self):
+                    pass
+
+                def is_browser(self):
+                    return True
+
+                def next_frame(self):
+                    pass
+
+                def has_claim_stamina(self):
+                    return False
+
+                def in_team_and_world(self):
+                    return True
+
+                def in_combat(self):
+                    return False
+
+                def find_treasure_icon(self):
+                    return None
+
+                def send_key(self, *a, **kw):
+                    pass
+
+                def center_camera(self):
+                    pass
+
+                def log_info(self, msg):
+                    pass
+
+                def tr(self, s):
+                    return s
+
+                def sleep(self, sec):
+                    pass
+
+                def walk_to_box(self, *a, **kw):
+                    attempt["n"] += 1
+                    if attempt["n"] == 1:
+                        raise WaitFailedException("stalled")
+                    return True
+
+                def walk_until_f(
+                    self,
+                    direction="w",
+                    time_out=1,
+                    raise_if_not_found=True,
+                    backward_time=0,
+                    **kw,
+                ):
+                    walk_calls.append((direction, time_out, backward_time, raise_if_not_found))
+                    if len(walk_calls) == 1:
+                        raise CannotFindException("cant find the f to enter")
+                    return True
+
+            tt = _FakeTreasureTask()
+            tt.walk_to_treasure()
+            # First walk_until_f call inside walk_to_treasure got backward_time=1.5 (not 0)
+            self.assertEqual(walk_calls[0][2], 1.5)
+            # Second call is backward recovery after CannotFindException
+            self.assertEqual(walk_calls[1][2], 1.8)
+            self.assertEqual(walk_calls[1][3], False)
+        finally:
+            hooks.uninstall_hooks()
+
 
 if __name__ == "__main__":
     unittest.main()
