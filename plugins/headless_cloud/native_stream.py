@@ -1857,23 +1857,40 @@ class KuroCloudHttpClient:
         if isinstance(dispatch_msg_obj, dict):
             merged.update(dispatch_msg_obj)
 
-        # Determine providerType from top-level payload or nested dispatchResult / dispatchMsg
+        # Determine providerType from top-level payload or nested dispatchResult / dispatchMsg.
+        # Prefer positive vendor IDs (> 0) because Kuro may return providerType=0 (unassigned)
+        # at the top level while the actual assigned providerType (e.g. 1=WeLink) lives inside
+        # dispatchResult/dispatchMsg.
         provider_type: Any = None
+        fallback_zero_ptype: Any = None
         for container in (payload, dispatch_obj, merged):
             for key in ("providerType", "provider_type", "supplierType", "vendorType"):
                 val = container.get(key)
                 if val is not None and not isinstance(val, bool) and str(val) != "":
-                    provider_type = val
-                    break
+                    try:
+                        val_int = int(val)
+                    except (TypeError, ValueError):
+                        val_int = None
+                    if val_int is not None and val_int > 0:
+                        provider_type = val
+                        break
+                    if fallback_zero_ptype is None:
+                        fallback_zero_ptype = val
             if provider_type is not None:
                 break
+        if provider_type is None:
+            provider_type = fallback_zero_ptype
 
         try:
             ptype_int = int(provider_type) if provider_type is not None else None
         except (TypeError, ValueError):
             ptype_int = None
 
-        if ptype_int != PROVIDER_TYPE_WELINK:
+        has_welink_fields = any(
+            (merged.get(k) not in (None, "") or payload.get(k) not in (None, ""))
+            for k in ("packedData", "packed_data", "gsIp", "gs_ip", "gsUrl", "gs_url")
+        )
+        if ptype_int != PROVIDER_TYPE_WELINK and not (ptype_int in (None, 0) and has_welink_fields):
             raise UnsupportedNativeVendorError(provider_type, dispatch_data=payload)
 
         def _pick(*names: str, default: Any = "") -> Any:
@@ -1982,11 +1999,14 @@ class KuroCloudHttpClient:
                 http_request=self._http_request,
             )
 
-        # If CommonStartGame already reported a non-WeLink providerType before queueing, fail fast
+        # If CommonStartGame already reported a concrete non-WeLink providerType (> 0, e.g.
+        # 2=Huoshan or 3=Tencent) before queueing, fail fast. Ignore providerType=0 because
+        # Kuro returns 0 when the session is still unassigned/queuing.
         early_ptype = start_data.get("providerType")
         if early_ptype is not None:
             try:
-                if int(early_ptype) != PROVIDER_TYPE_WELINK:
+                early_ptype_int = int(early_ptype)
+                if early_ptype_int > 0 and early_ptype_int != PROVIDER_TYPE_WELINK:
                     self.cancel_queue()
                     raise UnsupportedNativeVendorError(early_ptype, dispatch_data=start_data)
             except (TypeError, ValueError):

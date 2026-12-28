@@ -363,6 +363,7 @@ class HeadlessRuntime:
         *,
         persist_tag: bool = True,
         purpose: str = "task",
+        allow_standalone_fallback: bool = False,
     ) -> dict[str, Any]:
         norm_purpose = (purpose or "task").strip().lower()
         if norm_purpose == "login":
@@ -420,12 +421,30 @@ class HeadlessRuntime:
                     cap = HeadlessBrowserCaptureMethod(browser_cfg, self.exit_event)
                     try:
                         cap.start_browser()
-                    except BaseException:
+                    except BaseException as start_err:
                         try:
                             cap.close()
                         except Exception as close_err:
                             logger.debug("Error closing failed browser capture: %s", close_err)
-                        raise
+                        if effective_cdp_url and allow_standalone_fallback and isinstance(start_err, Exception):
+                            logger.warning(
+                                "Shared CDP Chromium (%s) unavailable during native->browser fallback (%s); "
+                                "launching standalone headless Chromium.",
+                                effective_cdp_url,
+                                start_err,
+                            )
+                            standalone_cfg = self._build_browser_cfg(cloud_cfg, account_tag=effective_tag, cdp_url="")
+                            cap = HeadlessBrowserCaptureMethod(standalone_cfg, self.exit_event)
+                            try:
+                                cap.start_browser()
+                            except BaseException:
+                                try:
+                                    cap.close()
+                                except Exception as close_err:
+                                    logger.debug("Error closing failed standalone browser capture: %s", close_err)
+                                raise
+                        else:
+                            raise
                     self._browser_capture = cap
 
         return self.cloud.inspect_state()
@@ -1455,7 +1474,11 @@ class HeadlessRuntime:
                     )
 
             if not used_native:
-                self.ensure_browser_started(account_tag=tag, persist_tag=False)
+                self.ensure_browser_started(
+                    account_tag=tag,
+                    persist_tag=False,
+                    allow_standalone_fallback=(self._get_transport_mode() == "native"),
+                )
                 self._write_worker_status(status_path)
                 enter_kwargs: dict[str, Any] = {"stop_event": self._task_stop_event, "account_tag": tag}
                 try:

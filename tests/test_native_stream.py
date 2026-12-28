@@ -1515,3 +1515,92 @@ def test_kuro_resolve_native_bitrate_env_and_clamping(monkeypatch: pytest.Monkey
     monkeypatch.setenv("OKWW_NATIVE_BITRATE", "not-a-number")
     assert KuroCloudHttpClient._resolve_native_bitrate() == 10000
 
+
+def test_kuro_start_and_wait_dispatch_ignores_early_provider_type_zero_while_queuing():
+    """CommonStartGame returning providerType=0 while queuing must poll GetQueueInfo instead of raising UnsupportedNativeVendorError(0)."""
+    calls: list[tuple[str, str]] = []
+    queue_polls = {"n": 0}
+
+    def transport(method: str, url: str, *, headers=None, body=None, timeout=15.0):
+        _ = headers, body, timeout
+        from urllib.parse import urlparse
+
+        path = urlparse(url).path
+        calls.append((method, path))
+        if path.endswith("/GamePlay/CommonStartGame"):
+            return 200, {}, json.dumps({"code": 0, "data": {"providerType": 0, "queueStatus": 1, "rank": 3}}).encode("utf-8")
+        if path.endswith("/GamePlay/CommonQueueInfo"):
+            queue_polls["n"] += 1
+            if queue_polls["n"] == 1:
+                return 200, {}, json.dumps({"code": 0, "data": {"providerType": 0, "queueStatus": 1, "rank": 1}}).encode("utf-8")
+            return 200, {}, json.dumps({
+                "code": 0,
+                "data": {
+                    "providerType": 0,
+                    "dispatchResult": {
+                        "providerType": PROVIDER_TYPE_WELINK,
+                        "gsIp": "10.0.0.1",
+                        "gsPort": 23456,
+                        "gsVer": "5.15.2",
+                        "packedData": "packed-ok",
+                        "wsUrl": "wss://webrtc-signaling.vlinkcloud.cn/ws-proxy",
+                    },
+                },
+            }).encode("utf-8")
+        if path.endswith("/GamePlay/CancelQueue"):
+            raise AssertionError("CancelQueue must NOT be called when providerType=0 while queuing")
+        return 404, {}, b"{}"
+
+    client = KuroCloudHttpClient(
+        {"cuid": "u1", "token": "sdk-tok"},
+        http_request=transport,
+    )
+    client.cloud_token = "cloud-tok"
+    welink = client.start_game_and_wait(node="n1", poll_interval=0.01, timeout=5.0)
+    assert welink is not None
+    assert welink["gs_url"] == "ws://10.0.0.1:23456"
+    assert welink["packed_data"] == "packed-ok"
+    assert queue_polls["n"] == 2
+
+
+def test_runtime_native_browser_fallback_launches_standalone_when_cdp_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """When native mode falls back to browser and shared CDP :9222 is not running, fall back to standalone Chromium."""
+    import plugins.headless_cloud.runtime as rt_mod
+
+    rt = _make_runtime(tmp_path, transport_mode="native", sidecar_url="http://127.0.0.1:9225")
+    rt.update_settings({"cloud": {"cdp_url": "http://127.0.0.1:9222"}})
+    monkeypatch.setattr(rt, "bootstrap", lambda: {})
+    monkeypatch.setattr(rt.cloud, "inspect_state", lambda: {"state": "login_required"})
+
+    seen_cdp_urls: list[str] = []
+
+    class _FakeBrowserCapture:
+        def __init__(self, cfg: dict[str, Any], _exit_event: Any) -> None:
+            self.cdp_url = str(cfg.get("cdp_url") or "")
+            self.account_tag = str(cfg.get("account_tag") or "default")
+            self._connected = False
+
+        def start_browser(self) -> None:
+            seen_cdp_urls.append(self.cdp_url)
+            if self.cdp_url:
+                raise RuntimeError("Failed to attach external Chromium via CDP: ECONNREFUSED 127.0.0.1:9222")
+            self._connected = True
+
+        def connected(self) -> bool:
+            return self._connected
+
+        def close(self) -> None:
+            self._connected = False
+
+    monkeypatch.setattr(rt_mod, "HeadlessBrowserCaptureMethod", _FakeBrowserCapture)
+
+    st = rt.ensure_browser_started(account_tag="acc1", persist_tag=False, allow_standalone_fallback=True)
+    assert st["state"] == "login_required"
+    assert seen_cdp_urls == ["http://127.0.0.1:9222", ""]
+    assert rt._browser_capture is not None
+    assert rt._browser_capture.cdp_url == ""
+
+
