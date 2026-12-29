@@ -425,17 +425,42 @@ def _filter_garden_ocr_noise(
         if filtered_res is not None:
             return filtered_res
 
-    # Pass 2 (weekly guide screen): locate a high-confidence stacked (score, GARDEN_LABEL) pair
-    # that satisfies upstream's exact column/vertical alignment check.
-    if not guide:
-        return None
-
+    # Pass 2: locate a high-confidence (GARDEN_LABEL, value) pair satisfying upstream's
+    # exact layout check:
+    # - guide=True (weekly guide screen): stacked (score above GARDEN_LABEL) in same column.
+    # - guide=False (settlement screen, e.g. Stage 12 clear): same-row (GARDEN_LABEL on left,
+    #   '已达到上限' or 'N/6000' on right), ignoring extra stats above and endless-mode hint
+    #   lines below ('通关后可以继续挑战无尽模式，阶段目标难度大幅提升' / '通关阶段12，可获得6000游历值').
     label_re = getattr(garden_cls, "GARDEN_LABEL", None)
     pair_matches = getattr(garden_cls, "_garden_pair_matches", None)
     if label_re is None or not callable(pair_matches):
         return None
 
     candidates = high_conf or boxes
+    if guide:
+        for idx, label_box in enumerate(candidates):
+            label_text = str(getattr(label_box, "name", label_box)).strip().rstrip(" :：")
+            if not label_re.fullmatch(label_text):
+                continue
+            label_conf = _box_confidence(label_box)
+            if label_conf is not None and label_conf < GARDEN_OCR_MIN_CONFIDENCE:
+                continue
+            for jdx, score_box in enumerate(candidates):
+                if jdx == idx:
+                    continue
+                score_text = str(getattr(score_box, "name", score_box)).strip().replace("／", "/")
+                if not _GARDEN_SCORE_TOKEN_RE.fullmatch(score_text):
+                    continue
+                score_conf = _box_confidence(score_box)
+                if score_conf is not None and score_conf < GARDEN_OCR_MIN_CONFIDENCE:
+                    continue
+                if pair_matches(score_box, label_box, stacked=True, wide=False):
+                    pair_res = orig_garden_status([score_box, label_box], guide=True)
+                    if pair_res is not None:
+                        return pair_res
+        return None
+
+    # Settlement screen (guide=False): isolate the row starting with GARDEN_LABEL.
     for idx, label_box in enumerate(candidates):
         label_text = str(getattr(label_box, "name", label_box)).strip().rstrip(" :：")
         if not label_re.fullmatch(label_text):
@@ -443,19 +468,34 @@ def _filter_garden_ocr_noise(
         label_conf = _box_confidence(label_box)
         if label_conf is not None and label_conf < GARDEN_OCR_MIN_CONFIDENCE:
             continue
-        for jdx, score_box in enumerate(candidates):
-            if jdx == idx:
-                continue
-            score_text = str(getattr(score_box, "name", score_box)).strip().replace("／", "/")
-            if not _GARDEN_SCORE_TOKEN_RE.fullmatch(score_text):
-                continue
-            score_conf = _box_confidence(score_box)
-            if score_conf is not None and score_conf < GARDEN_OCR_MIN_CONFIDENCE:
-                continue
-            if pair_matches(score_box, label_box, stacked=True, wide=False):
-                pair_res = orig_garden_status([score_box, label_box], guide=True)
-                if pair_res is not None:
-                    return pair_res
+
+        if hasattr(label_box, "x") and hasattr(label_box, "y"):
+            row_values = [
+                b
+                for jdx, b in enumerate(candidates)
+                if jdx != idx
+                and hasattr(b, "x")
+                and hasattr(b, "y")
+                and pair_matches(label_box, b, stacked=False, wide=True)
+            ]
+            row_values.sort(key=lambda b: float(getattr(b, "x", 0.0)))
+            if row_values:
+                row_res = orig_garden_status([label_box, *row_values], guide=False)
+                if row_res is not None:
+                    return row_res
+                # Fallback to the nearest value box right of GARDEN_LABEL (e.g. '已达到上限')
+                first_res = orig_garden_status([label_box, row_values[0]], guide=False)
+                if first_res is not None:
+                    return first_res
+        else:
+            # Text-only observations without layout boxes: try 1..3 tokens immediately after label
+            for span in (1, 2, 3):
+                slice_vals = candidates[idx + 1 : idx + 1 + span]
+                if not slice_vals:
+                    break
+                row_res = orig_garden_status([label_box, *slice_vals], guide=False)
+                if row_res is not None:
+                    return row_res
     return None
 
 

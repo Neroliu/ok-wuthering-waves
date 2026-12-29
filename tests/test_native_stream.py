@@ -1805,4 +1805,176 @@ def test_garden_status_hook_tolerates_low_confidence_decorative_ocr_noise():
     assert _StubGardenTask._garden_status(noisy_6000, guide=True) is None
 
 
+def test_garden_status_handles_stage12_settlement_with_endless_hint_text():
+    """Stage 12 clear settlement shows '通关后可以继续挑战无尽模式，阶段目标难度大幅提升'
+    below '本周游历值 已达到上限', which breaks upstream GARDEN_CAP.fullmatch(after).
+    Hook must isolate the same-row (本周游历值, 已达到上限 / N/6000) pair cleanly.
+    """
+    import re
+    import sys
+    import types
+    import plugins.headless_cloud.garden_enhance as ge
+    from plugins.headless_cloud import hooks
+
+    class _OcrBox:
+        def __init__(self, name: str, x: int, y: int, width: int, height: int, confidence: float = 1.0):
+            self.name = name
+            self.x = x
+            self.y = y
+            self.width = width
+            self.height = height
+            self.confidence = confidence
+
+    class _StubGardenTask:
+        GARDEN_TARGET_POINTS = 6000
+        GARDEN_LABEL = re.compile(r"(?:本[周週])?[游遊][历歷]值|Weekly\s*(?:Points|Progress)", re.I)
+        GARDEN_CAP = re.compile(r"已[达達]到?上限|Limit\s*Reached", re.I)
+
+        @staticmethod
+        def _garden_pair_matches(a, b, *, stacked, wide):
+            if not hasattr(a, "x") or not hasattr(b, "x"):
+                return True
+            height = max(a.height, b.height)
+            overlap = min(a.y + a.height, b.y + b.height) - max(a.y, b.y)
+            if overlap >= min(a.height, b.height) / 2:
+                return a.x < b.x and (wide or b.x <= a.x + a.width + height)
+            return (
+                stacked
+                and a.y < b.y <= a.y + a.height + height
+                and max(a.x, b.x) < min(a.x + a.width, b.x + b.width)
+            )
+
+        @classmethod
+        def _garden_status(cls, texts, *, guide=False):
+            boxes = list(texts or ())
+            parts = [str(getattr(box, "name", box)).strip().replace("／", "/") for box in boxes]
+            for i in range(1, len(parts)):
+                split = parts[i - 1].endswith("/") or parts[i].startswith("/")
+                if guide or split or cls.GARDEN_LABEL.fullmatch(parts[i - 1].rstrip(" :：")):
+                    if not cls._garden_pair_matches(
+                        boxes[i - 1],
+                        boxes[i],
+                        stacked=guide and not split,
+                        wide=not guide and not split,
+                    ):
+                        return None
+            text = re.sub(r"\s*/\s*", "/", " ".join(parts)).strip()
+            fields = cls.GARDEN_LABEL.split(text)
+            if len(fields) > 2 or text.count("/") > 1:
+                return None
+            if len(fields) == 2:
+                before, after = (field.strip(" :：") for field in fields)
+                if before and after and (
+                    guide or "/" in before or cls.GARDEN_CAP.search(before) or re.fullmatch(r"[\d., +\-]+", before)
+                ):
+                    return None
+                text = after or before
+                if cls.GARDEN_CAP.fullmatch(text):
+                    return True
+            suffix = rf"/{cls.GARDEN_TARGET_POINTS}"
+            if guide and len(fields) == 2:
+                suffix = rf"(?:{suffix})?"
+            score = re.fullmatch(rf"(0|[1-9][0-9]{{0,3}}){suffix}", text)
+            if not score or int(score[1]) > cls.GARDEN_TARGET_POINTS:
+                return None
+            return int(score[1]) == cls.GARDEN_TARGET_POINTS
+
+        def open_garden_weekly_page(self):
+            pass
+
+        def _choose_first_blessing(self):
+            pass
+
+        def run(self):
+            pass
+
+    # Exact OCR layout observed on 2026-12-29 14:11:36 / 14:14:42 / 14:44:41 Stage 12 victory screen
+    stage12_capped = [
+        _OcrBox("总天数", 800, 400, 96, 36, 1.00),
+        _OcrBox("36", 1554, 400, 50, 36, 1.00),
+        _OcrBox("Y", 1620, 402, 20, 28, 0.61),
+        _OcrBox("累计达到最高收益", 800, 456, 224, 36, 1.00),
+        _OcrBox("31010", 1495, 456, 108, 36, 1.00),
+        _OcrBox("空", 1620, 460, 24, 28, 0.76),
+        _OcrBox("最大日收益", 800, 512, 146, 36, 1.00),
+        _OcrBox("2286", 1515, 512, 88, 36, 1.00),
+        _OcrBox("本周游历值", 800, 566, 146, 36, 0.99),
+        _OcrBox("已达到上限", 1455, 566, 148, 36, 1.00),
+        _OcrBox("通关后可以继续挑战无尽模式，阶段目标难度大幅提升", 768, 632, 700, 34, 1.00),
+        _OcrBox("通关阶段12，可获得6000游历值", 768, 672, 420, 34, 1.00),
+    ]
+    stage12_partial = [
+        _OcrBox("总天数", 800, 400, 96, 36, 1.00),
+        _OcrBox("36", 1554, 400, 50, 36, 1.00),
+        _OcrBox("本周游历值", 800, 566, 146, 36, 1.00),
+        _OcrBox("4000/6000", 1455, 566, 148, 36, 1.00),
+        _OcrBox("通关后可以继续挑战无尽模式，阶段目标难度大幅提升", 768, 632, 700, 34, 1.00),
+    ]
+
+    # Upstream fails on both because of the trailing endless-mode hint line
+    assert _StubGardenTask._garden_status(stage12_capped, guide=False) is None
+    assert _StubGardenTask._garden_status(stage12_partial, guide=False) is None
+
+    fake_garden_mod = types.ModuleType("src.task.GardenTask")
+    fake_garden_mod.GardenTask = _StubGardenTask
+    fake_one_mod = types.ModuleType("src.task.WWOneTimeTask")
+    fake_one_mod.WWOneTimeTask = type("WWOneTimeTask", (), {"run": staticmethod(lambda self: None)})
+    saved_mods = {k: sys.modules.get(k) for k in ("src.task.GardenTask", "src.task.WWOneTimeTask")}
+    sys.modules["src.task.GardenTask"] = fake_garden_mod
+    sys.modules["src.task.WWOneTimeTask"] = fake_one_mod
+    try:
+        ge.install_garden_task_hook(hooks._patch)
+        assert _StubGardenTask._garden_status(stage12_capped, guide=False) is True
+        assert _StubGardenTask._garden_status(stage12_partial, guide=False) is False
+        # Text-only settlement fallback also works
+        assert _StubGardenTask._garden_status(
+            ["总天数", "36", "本周游历值", "已达到上限", "通关后可以继续挑战无尽模式"],
+            guide=False,
+        ) is True
+        # Negative case: no valid value on the 本周游历值 row -> still None
+        assert _StubGardenTask._garden_status(
+            [
+                _OcrBox("本周游历值", 800, 566, 146, 36, 1.00),
+                _OcrBox("通关后可以继续挑战无尽模式", 768, 632, 700, 34, 1.00),
+            ],
+            guide=False,
+        ) is None
+    finally:
+        hooks.uninstall_hooks()
+        for k, v in saved_mods.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_kuro_start_game_and_wait_retries_transient_code_1725(monkeypatch):
+    """CommonStartGame transient code=1725 should retry with backoff before failing."""
+    import plugins.headless_cloud.native_stream as ns
+
+    monkeypatch.setattr(ns, "KURO_START_RETRY_DELAY_SEC", 0.0)
+    client = ns.KuroCloudHttpClient({"cuid": "u1", "token": "t1"})
+    calls = {"n": 0}
+
+    def _fake_start_game(**_kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            err = ns.NativeStreamError("Kuro Cloud API /GamePlay/CommonStartGame 失败 (code=1725): 开始游戏失败，请稍后重试")
+            err.api_code = 1725
+            raise err
+        return {
+            "providerType": ns.PROVIDER_TYPE_WELINK,
+            "sdkParams": json.dumps({"appId": "a1", "clientId": "c1", "token": "tk", "sign": "sg"}),
+        }
+
+    monkeypatch.setattr(client, "start_game", _fake_start_game)
+    monkeypatch.setattr(client, "_has_dispatch_ready", lambda data: True)
+    monkeypatch.setattr(client, "extract_welink_dispatch", lambda data, **_kw: {"ok": True, "calls": calls["n"]})
+
+    res = client.start_game_and_wait(timeout=5.0)
+    assert res == {"ok": True, "calls": 2}
+    assert calls["n"] == 2
+
+
+
 

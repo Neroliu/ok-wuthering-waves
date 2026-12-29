@@ -87,6 +87,9 @@ PROVIDER_NAMES: dict[int, str] = {
 
 KURO_CODE_SUCCESS = 0
 KURO_CODE_QUEUING = 1712
+KURO_CODE_START_RETRYABLE = (1725,)
+KURO_START_RETRY_MAX = 2
+KURO_START_RETRY_DELAY_SEC = 3.0
 KURO_MAINTENANCE_CODES = frozenset({304, 305})
 KURO_AUTH_ERROR_CODES = frozenset({315, 317, 319, 320, 401, 403, 10001, 10002, 20001})
 
@@ -1331,7 +1334,9 @@ class KuroCloudHttpClient:
             or any(kw in lowered or kw in message for kw in _AUTH_ERROR_KEYWORDS)
         ):
             raise CloudLoginRequiredError(f"云·鸣潮登录态已过期或无效 ({path}, code={code}): {message}")
-        raise NativeStreamError(f"Kuro Cloud API {path} 失败 (code={code}): {message}")
+        err = NativeStreamError(f"Kuro Cloud API {path} 失败 (code={code}): {message}")
+        err.api_code = code_int  # type: ignore[attr-defined]
+        raise err
 
     def login(self) -> dict[str, Any]:
         """Authenticate against ``POST /Login/Login`` using persisted ``sdkLoginInfo``."""
@@ -1983,14 +1988,39 @@ class KuroCloudHttpClient:
         Returns WeLink parameters dict, returns ``None`` if cancelled via ``stop_event``,
         or raises ``UnsupportedNativeVendorError`` if Kuro dispatches a non-WeLink vendor.
         """
-        start_data = self.start_game(
-            node=node,
-            node_list=node_list,
-            pay_type=pay_type,
-            width=width,
-            height=height,
-            fps=fps,
-        )
+        start_data: dict[str, Any] = {}
+        for start_attempt in range(KURO_START_RETRY_MAX + 1):
+            try:
+                start_data = self.start_game(
+                    node=node,
+                    node_list=node_list,
+                    pay_type=pay_type,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                )
+                break
+            except NativeStreamError as err:
+                err_code = getattr(err, "api_code", None)
+                err_str = str(err)
+                is_retryable = err_code in KURO_CODE_START_RETRYABLE or any(
+                    f"code={c}" in err_str for c in KURO_CODE_START_RETRYABLE
+                )
+                if is_retryable and start_attempt < KURO_START_RETRY_MAX:
+                    logger.warning(
+                        "Kuro CommonStartGame transient error (%s); retrying (%d/%d) after %.1fs",
+                        err_str,
+                        start_attempt + 1,
+                        KURO_START_RETRY_MAX,
+                        KURO_START_RETRY_DELAY_SEC,
+                    )
+                    if stop_event is not None:
+                        if stop_event.wait(KURO_START_RETRY_DELAY_SEC):
+                            return None
+                    else:
+                        time.sleep(KURO_START_RETRY_DELAY_SEC)
+                    continue
+                raise
         if self._has_dispatch_ready(start_data):
             return self.extract_welink_dispatch(
                 start_data,
