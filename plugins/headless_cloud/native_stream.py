@@ -3060,9 +3060,13 @@ class NativeStreamInteraction(_OkBaseInteraction):
         "end": "End",
     }
 
+    MIN_CLICK_HOLD_SEC: float = 0.05
+    MIN_KEY_HOLD_SEC: float = 0.05
+
     def __init__(self, capture: NativeStreamCaptureMethod):
         super().__init__(capture)
         self.key_map = dict(self.KEY_MAP)
+        self._last_pointer_pos: tuple[int, int] | None = None
 
     def _map_key(self, key: Any) -> str:
         key_str = str(key).lower()
@@ -3087,9 +3091,19 @@ class NativeStreamInteraction(_OkBaseInteraction):
     def activate(self) -> None:
         pass
 
+    def _compute_pre_move(self, fx: int, fy: int) -> tuple[int, int]:
+        vw = int(getattr(self.capture, "width", 1920) or 1920)
+        vh = int(getattr(self.capture, "height", 1080) or 1080)
+        dx = -2 if fx >= 2 else 2
+        dy = -2 if fy >= 2 else 2
+        pre_x = max(0, min(max(0, vw - 1), fx + dx))
+        pre_y = max(0, min(max(0, vh - 1), fy + dy))
+        return pre_x, pre_y
+
     def send_key(self, key: Any, down_time: float = 0.02) -> None:
         mapped = self._map_key(key)
-        hold_ms = max(1, int(round(max(0.0, float(down_time)) * 1000)))
+        min_hold_ms = int(round(self.MIN_KEY_HOLD_SEC * 1000))
+        hold_ms = max(min_hold_ms, int(round(max(0.0, float(down_time or 0.0)) * 1000)))
         self.capture.remote_key(mapped, action="press", delay_ms=hold_ms)
 
     def send_key_down(self, key: Any) -> None:
@@ -3102,6 +3116,12 @@ class NativeStreamInteraction(_OkBaseInteraction):
 
     def mouse_down(self, x: int = -1, y: int = -1, name: Any = None, key: str = "left") -> None:
         button = self._norm_button(key)
+        if x != -1 and y != -1:
+            fx, fy = int(round(x)), int(round(y))
+            if self._last_pointer_pos is None or self._last_pointer_pos == (fx, fy):
+                pre_x, pre_y = self._compute_pre_move(fx, fy)
+                self.capture.remote_pointer("move", pre_x, pre_y)
+            self._last_pointer_pos = (fx, fy)
         self.capture.remote_pointer("down", x, y, button=button)
 
     def mouse_up(self, key: str = "left") -> None:
@@ -3109,6 +3129,8 @@ class NativeStreamInteraction(_OkBaseInteraction):
         self.capture.remote_pointer("up", -1, -1, button=button)
 
     def move(self, x: int, y: int) -> None:
+        if x != -1 and y != -1:
+            self._last_pointer_pos = (int(round(x)), int(round(y)))
         self.capture.remote_pointer("move", x, y)
 
     def move_rel(self, dx: float, dy: float) -> None:
@@ -3146,7 +3168,14 @@ class NativeStreamInteraction(_OkBaseInteraction):
         key: str = "left",
     ) -> None:
         button = self._norm_button(key)
-        hold_ms = max(1, int(round(max(0.0, float(down_time)) * 1000)))
+        min_hold_ms = int(round(self.MIN_CLICK_HOLD_SEC * 1000))
+        hold_ms = max(min_hold_ms, int(round(max(0.0, float(down_time or 0.0)) * 1000)))
+        if x != -1 and y != -1:
+            fx, fy = int(round(x)), int(round(y))
+            if self._last_pointer_pos is None or self._last_pointer_pos == (fx, fy):
+                pre_x, pre_y = self._compute_pre_move(fx, fy)
+                self.capture.remote_pointer("move", pre_x, pre_y)
+            self._last_pointer_pos = (fx, fy)
         self.capture.remote_click(x, y, button=button, delay_ms=hold_ms)
 
     def input_text(self, text: str) -> None:

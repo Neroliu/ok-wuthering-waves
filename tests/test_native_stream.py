@@ -1604,3 +1604,205 @@ def test_runtime_native_browser_fallback_launches_standalone_when_cdp_refused(
     assert rt._browser_capture.cdp_url == ""
 
 
+def test_native_interaction_enforces_min_hold_and_pre_move():
+    """NativeStreamInteraction enforces >=50ms hold for clicks/keys and pre-moves on first/repeated coords."""
+    sent: list[dict[str, Any]] = []
+
+    class _StubCapture:
+        width = 1920
+        height = 1080
+
+        def connected(self) -> bool:
+            return True
+
+        def remote_click(self, x: float, y: float, button: str = "left", delay_ms: int = 30) -> bool:
+            sent.append({"op": "mouse_click", "x": x, "y": y, "button": button, "hold_ms": delay_ms})
+            return True
+
+        def remote_pointer(self, action: str, x: float, y: float, button: str = "left") -> bool:
+            sent.append({"op": f"mouse_{action}", "x": x, "y": y, "button": button})
+            return True
+
+        def remote_key(self, key: str, action: str = "press", delay_ms: int = 30) -> bool:
+            sent.append({"op": f"key_{action}", "key": key, "hold_ms": delay_ms})
+            return True
+
+    inter = NativeStreamInteraction(_StubCapture())  # type: ignore[arg-type]
+
+    # Default click (down_time=0.01) must clamp to >=50ms and pre-move on first click
+    inter.click(460, 896)
+    assert sent[0] == {"op": "mouse_move", "x": 458, "y": 894, "button": "left"}
+    assert sent[1] == {"op": "mouse_click", "x": 460, "y": 896, "button": "left", "hold_ms": 50}
+
+    # Repeated click at identical coords must also pre-move to re-trigger hover/click in UE5
+    sent.clear()
+    inter.click(460, 896, down_time=0.08)
+    assert sent[0] == {"op": "mouse_move", "x": 458, "y": 894, "button": "left"}
+    assert sent[1] == {"op": "mouse_click", "x": 460, "y": 896, "button": "left", "hold_ms": 80}
+
+    # Click at a new position skips redundant pre-move
+    sent.clear()
+    inter.click(1729, 511, down_time=0.01)
+    assert sent == [{"op": "mouse_click", "x": 1729, "y": 511, "button": "left", "hold_ms": 50}]
+
+    # Key press default (down_time=0.02) clamps to >=50ms; longer holds preserved
+    sent.clear()
+    inter.send_key("b")
+    inter.send_key("f2", down_time=0.12)
+    assert sent == [
+        {"op": "key_press", "key": "b", "hold_ms": 50},
+        {"op": "key_press", "key": "F2", "hold_ms": 120},
+    ]
+
+
+def test_garden_status_hook_tolerates_low_confidence_decorative_ocr_noise():
+    """GardenTask._garden_status hook accepts [score_1.0, 游历值_1.0] even with low-conf UI art noise."""
+    import re
+    import sys
+    import types
+    from dataclasses import dataclass
+    from plugins.headless_cloud import garden_enhance as ge, hooks
+
+    @dataclass
+    class _OcrBox:
+        name: str
+        x: int
+        y: int
+        width: int
+        height: int
+        confidence: float = 1.0
+
+    # Mirror upstream src/task/GardenTask.py _garden_pair_matches + _garden_status exactly
+    class _StubGardenTask:
+        GARDEN_TARGET_POINTS = 6000
+        GARDEN_LABEL = re.compile(r"游历值|Journey", re.IGNORECASE)
+        GARDEN_CAP = re.compile(r"已满|MAX", re.IGNORECASE)
+
+        @staticmethod
+        def _garden_pair_matches(a, b, *, stacked, wide):
+            if not hasattr(a, "x") or not hasattr(b, "x"):
+                return True
+            height = max(a.height, b.height)
+            overlap = min(a.y + a.height, b.y + b.height) - max(a.y, b.y)
+            if overlap >= min(a.height, b.height) / 2:
+                return a.x < b.x and (wide or b.x <= a.x + a.width + height)
+            return (
+                stacked
+                and a.y < b.y <= a.y + a.height + height
+                and max(a.x, b.x) < min(a.x + a.width, b.x + b.width)
+            )
+
+        @classmethod
+        def _garden_status(cls, texts, *, guide=False):
+            boxes = list(texts or ())
+            parts = [str(getattr(box, "name", box)).strip().replace("／", "/") for box in boxes]
+            for i in range(1, len(parts)):
+                split = parts[i - 1].endswith("/") or parts[i].startswith("/")
+                if guide or split or cls.GARDEN_LABEL.fullmatch(parts[i - 1].rstrip(" :：")):
+                    if not cls._garden_pair_matches(
+                        boxes[i - 1],
+                        boxes[i],
+                        stacked=guide and not split,
+                        wide=not guide and not split,
+                    ):
+                        return None
+            text = re.sub(r"\s*/\s*", "/", " ".join(parts)).strip()
+            fields = cls.GARDEN_LABEL.split(text)
+            if len(fields) > 2 or text.count("/") > 1:
+                return None
+            if len(fields) == 2:
+                before, after = (field.strip(" :：") for field in fields)
+                if before and after and (
+                    guide
+                    or "/" in before
+                    or cls.GARDEN_CAP.search(before)
+                    or re.fullmatch(r"[\d., +\-]+", before)
+                ):
+                    return None
+                text = after or before
+                if cls.GARDEN_CAP.fullmatch(text):
+                    return True
+            suffix = rf"/{cls.GARDEN_TARGET_POINTS}"
+            if guide and len(fields) == 2:
+                suffix = rf"(?:{suffix})?"
+            score = re.fullmatch(rf"(0|[1-9][0-9]{{0,3}}){suffix}", text)
+            if not score or int(score[1]) > cls.GARDEN_TARGET_POINTS:
+                return None
+            return int(score[1]) == cls.GARDEN_TARGET_POINTS
+
+        def open_garden_weekly_page(self):
+            pass
+
+        def _choose_first_blessing(self):
+            pass
+
+        def run(self):
+            pass
+
+    class _StubWWOneTimeTask:
+        pass
+
+    garden_mod = types.ModuleType("src.task.GardenTask")
+    garden_mod.GardenTask = _StubGardenTask  # type: ignore[attr-defined]
+    ww_mod = types.ModuleType("src.task.WWOneTimeTask")
+    ww_mod.WWOneTimeTask = _StubWWOneTimeTask  # type: ignore[attr-defined]
+
+    saved_mods = {
+        k: sys.modules.get(k)
+        for k in ("src.task.GardenTask", "src.task.WWOneTimeTask")
+    }
+    sys.modules["src.task.GardenTask"] = garden_mod
+    sys.modules["src.task.WWOneTimeTask"] = ww_mod
+    try:
+        # Before hook: exact 2026-12-29 native OCR payloads fail upstream strict check
+        noisy_6000 = [
+            _OcrBox("4", 412, 875, 10, 14, 0.58),
+            _OcrBox("6000", 365, 902, 130, 48, 1.00),
+            _OcrBox("游历值", 370, 962, 92, 32, 1.00),
+            _OcrBox("W", 470, 965, 22, 18, 0.59),
+            _OcrBox("42222 7J4A99", 368, 1005, 140, 18, 0.53),
+        ]
+        noisy_0 = [
+            _OcrBox("0", 390, 902, 42, 48, 1.00),
+            _OcrBox("游历值", 370, 962, 92, 32, 1.00),
+            _OcrBox("42222 J97", 368, 1005, 120, 18, 0.52),
+        ]
+        assert _StubGardenTask._garden_status(noisy_6000, guide=True) is None
+        assert _StubGardenTask._garden_status(noisy_0, guide=True) is None
+
+        # Install hook cleanly
+        ge.install_garden_task_hook(hooks._patch)
+        assert _StubGardenTask._garden_status(noisy_6000, guide=True) is True
+        assert _StubGardenTask._garden_status(noisy_0, guide=True) is False
+        assert _StubGardenTask()._garden_status(noisy_6000, guide=True) is True
+
+        # Safety negative cases must STILL return None
+        assert _StubGardenTask._garden_status([], guide=True) is None
+        assert _StubGardenTask._garden_status([_OcrBox("6000", 365, 902, 130, 48, 1.00)], guide=True) is None
+        assert _StubGardenTask._garden_status(
+            [
+                _OcrBox("6000", 100, 902, 100, 48, 1.00),
+                _OcrBox("游历值", 400, 962, 92, 32, 1.00),  # different column
+            ],
+            guide=True,
+        ) is None
+        assert _StubGardenTask._garden_status(
+            [
+                _OcrBox("9999", 365, 902, 130, 48, 1.00),
+                _OcrBox("游历值", 370, 962, 92, 32, 1.00),
+            ],
+            guide=True,
+        ) is None
+    finally:
+        hooks.uninstall_hooks()
+        for k, v in saved_mods.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+    # After uninstall, original strict behavior is restored
+    assert _StubGardenTask._garden_status(noisy_6000, guide=True) is None
+
+
+

@@ -43,6 +43,8 @@ SPEED_CLICK_AFTER_SLEEP = 0.5
 SPEED_ROI: tuple[float, float, float, float] = (0.625, 0.030, 0.710, 0.095)
 SPEED_CLICK: tuple[float, float] = (0.668, 0.060)
 _SPEED_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)")
+_GARDEN_SCORE_TOKEN_RE = re.compile(r"^(?:0|[1-9][0-9]{0,3})(?:/[1-9][0-9]{0,4})?$")
+GARDEN_OCR_MIN_CONFIDENCE = 0.70
 
 # 3 card slots normalized (16:9) portrait/header safe click centers (avoiding text hyperlinks)
 CARD_SAFE_CENTERS: tuple[tuple[float, float], ...] = (
@@ -380,6 +382,83 @@ def _try_stuck_recovery(
     return "esc"
 
 
+def _box_confidence(box: Any) -> float | None:
+    conf = getattr(box, "confidence", None)
+    if conf is None or isinstance(conf, bool):
+        return None
+    try:
+        return float(conf)
+    except (TypeError, ValueError):
+        return None
+
+
+def _filter_garden_ocr_noise(
+    garden_cls: Any,
+    orig_garden_status: Callable[..., bool | None],
+    texts: Any,
+    *,
+    guide: bool = False,
+) -> bool | None:
+    """Delegate to upstream ``GardenTask._garden_status``, tolerating low-confidence UI art noise.
+
+    On crisp 1080p native WebRTC frames, PPOCRv6 occasionally detects tiny decorative UI ticks
+    above the weekly points number (e.g. ``4_0.58``) or the micro-barcode under ``游历值``
+    (e.g. ``470%128_0.57``, ``47052871484077_0.53``) inside ``(0.102, 0.793, 0.284, 0.956)``.
+    Upstream ``_garden_status`` rejects any extra token, causing false ``Failed to read Check
+    Weekly Garden`` errors even when ``[6000_1.00, 游历值_1.00]`` was read cleanly.
+    """
+    direct = orig_garden_status(texts, guide=guide)
+    if direct is not None:
+        return direct
+
+    boxes = list(texts or ())
+    if len(boxes) < 2:
+        return None
+
+    # Pass 1: drop low-confidence (< 0.70) OCR hallucinations while keeping text-only items.
+    high_conf = [
+        b for b in boxes
+        if (c := _box_confidence(b)) is None or c >= GARDEN_OCR_MIN_CONFIDENCE
+    ]
+    if high_conf and len(high_conf) < len(boxes):
+        filtered_res = orig_garden_status(high_conf, guide=guide)
+        if filtered_res is not None:
+            return filtered_res
+
+    # Pass 2 (weekly guide screen): locate a high-confidence stacked (score, GARDEN_LABEL) pair
+    # that satisfies upstream's exact column/vertical alignment check.
+    if not guide:
+        return None
+
+    label_re = getattr(garden_cls, "GARDEN_LABEL", None)
+    pair_matches = getattr(garden_cls, "_garden_pair_matches", None)
+    if label_re is None or not callable(pair_matches):
+        return None
+
+    candidates = high_conf or boxes
+    for idx, label_box in enumerate(candidates):
+        label_text = str(getattr(label_box, "name", label_box)).strip().rstrip(" :：")
+        if not label_re.fullmatch(label_text):
+            continue
+        label_conf = _box_confidence(label_box)
+        if label_conf is not None and label_conf < GARDEN_OCR_MIN_CONFIDENCE:
+            continue
+        for jdx, score_box in enumerate(candidates):
+            if jdx == idx:
+                continue
+            score_text = str(getattr(score_box, "name", score_box)).strip().replace("／", "/")
+            if not _GARDEN_SCORE_TOKEN_RE.fullmatch(score_text):
+                continue
+            score_conf = _box_confidence(score_box)
+            if score_conf is not None and score_conf < GARDEN_OCR_MIN_CONFIDENCE:
+                continue
+            if pair_matches(score_box, label_box, stacked=True, wide=False):
+                pair_res = orig_garden_status([score_box, label_box], guide=True)
+                if pair_res is not None:
+                    return pair_res
+    return None
+
+
 def install_garden_task_hook(
     patch_fn: Callable[[Any, str, Any], None],
     *,
@@ -640,6 +719,13 @@ def install_garden_task_hook(
                     delattr(self_task, "garden_priority_features")
                 except Exception:
                     pass
+
+    orig_garden_status = getattr(GardenTask, "_garden_status", None)
+    if callable(orig_garden_status):
+        def _enhanced_garden_status(cls, texts, *, guide=False):
+            return _filter_garden_ocr_noise(cls, orig_garden_status, texts, guide=guide)
+
+        patch_fn(GardenTask, "_garden_status", classmethod(_enhanced_garden_status))
 
     patch_fn(GardenTask, "open_garden_weekly_page", _enhanced_open_garden_weekly_page)
     patch_fn(GardenTask, "_choose_first_blessing", _enhanced_choose_first_blessing)
