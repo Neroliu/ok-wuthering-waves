@@ -2,6 +2,25 @@
 
 Release history starts at v3.0.0.
 
+## v4.0.8 (2027-01-02)
+- Moved Square Up: Game of Fate from Trigger Tasks to a manual one-time event task directly below Daily Task. Click Run, then open the challenge page or enter a match to let the task take over and stop after the results.
+- Handled the curio tutorial overlay prompts during Square Up matches.
+- Known limitation: Auto Loadout may still fail to read which preset is in use during setup; if that happens, enter the match manually so the task can take over.
+
+## v4.0.7 (2027-01-02)
+- Added a trigger task for the 4.0 dice event (Square Up: Game of Fate) on Simplified Chinese and English game clients. It handles tutorial prompts, equips a loadout, selects the difficulty (including Hard then Duel with a confirmation guard after a lost or interrupted Duel) and plays matches across all emblems (#1977).
+- Fixed Boss HP bar detection in PC game windows narrower than 16:9 by anchoring the search region to the top edge of the window (#2014).
+- Fixed 4-Cost Echo boss selection by verifying portrait list scrolling and scaling Guidebook coordinates across resolutions (#2020).
+- Nightmare Nest now resumes partially completed named nests and rechecks missing progress once before moving on (#2019).
+- In the cloud game, reward dialogs now recheck a fresh frame before retrying ESC (#2009).
+- Added 3840x2160 to the game window resize options.
+- Updated ok-script to 3.0.40. This verifies Windows child-session agent elevation and readiness before starting or resuming tasks, and skips automatic startup update checks in local source checkouts while explaining unsupported update environments.
+
+## v4.0.6 (2027-01-01)
+- Added experimental Mac installers for Apple silicon (macOS 15 or newer). Drag the app from the DMG to Applications, eject the image and open it. The window runs the existing foreground commands: enter the game, read the daily status and the guarded Daily Task. Opening the app does not start the game.
+- The Mac version updates itself from GitHub, or from MirrorChyan with the China package. China and Global are download and update routes: both support only the global client in Simplified Chinese on the Asia server, full screen on a 1920×1080 main display, already signed in and kept in front.
+- The Mac app is not signed or notarized by Apple, so macOS may block the first launch.
+
 ## v4.0.5 (2027-01-01)
 - Fixed Garden stopping with a recognition error when tiny decorative text was read below the weekly points on the guide page (#2008).
 - Auto Combat no longer crashes when the current character is briefly not recognized (#2016).

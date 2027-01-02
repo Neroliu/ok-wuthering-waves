@@ -2,6 +2,25 @@
 
 El historial comienza en v3.0.0.
 
+## v4.0.8 (2027-01-02)
+- Se movió Square Up: Game of Fate (duelo de dados) de tareas automáticas a una tarea manual única de evento situada justo debajo de Tarea Diaria. Pulsa Ejecutar y abre la página del desafío o entra en una partida para que la tarea tome el control y termine tras los resultados.
+- Se añadió el manejo de los avisos del tutorial de curiosidades durante las partidas de Square Up.
+- Limitación conocida: la configuración automática puede seguir sin leer qué conjunto está en uso durante la preparación; si ocurre, entra manualmente en la partida para que la tarea tome el control.
+
+## v4.0.7 (2027-01-02)
+- Se añadió una tarea automática para el evento de dados de la versión 4.0 (Square Up: Game of Fate (duelo de dados)) en clientes en chino simplificado e inglés. Gestiona los avisos del tutorial, equipa la configuración, elige la dificultad (incluido Difícil y luego Duelo, con aviso de confirmación antes de volver a apostar tras un Duelo perdido o interrumpido) y juega con todos los emblemas (#1977).
+- Se corrigió la detección de la barra de vida de jefes en ventanas de PC más estrechas que 16:9 anclando la zona de búsqueda al borde superior de la ventana (#2014).
+- Se corrigió la selección de jefes de Eco de coste 4 verificando el desplazamiento de la lista de retratos y escalando las coordenadas de la Guía según la resolución (#2020).
+- Nido de Pesadilla ahora retoma los nidos con nombre completados parcialmente y vuelve a comprobar una vez el progreso faltante antes de continuar (#2019).
+- En el juego en la nube, los diálogos de recompensa ahora comprueban un fotograma nuevo antes de reintentar ESC (#2009).
+- Se añadió 3840x2160 a las opciones de tamaño de la ventana del juego.
+- Se actualizó ok-script a 3.0.40. Verifica la elevación y disponibilidad del agente de sesión secundaria de Windows antes de iniciar o reanudar tareas, y omite las comprobaciones automáticas de actualización al iniciar en copias locales del código fuente explicando los entornos de actualización no compatibles.
+
+## v4.0.6 (2027-01-01)
+- Se añadieron instaladores experimentales para Mac con Apple Silicon (macOS 15 o posterior). Arrastra la aplicación del DMG a Aplicaciones, expulsa la imagen y ábrela. La ventana ejecuta las funciones en primer plano ya existentes: entrar al juego, leer el estado diario y la Tarea Diaria con protecciones. Abrir la aplicación no inicia el juego.
+- La versión para Mac se actualiza desde GitHub, o desde MirrorChyan con el paquete China. China y Global son rutas de descarga y actualización: ambas admiten solo el cliente global en chino simplificado, servidor Asia, pantalla principal a 1920×1080 en pantalla completa, con la sesión iniciada y el juego en primer plano.
+- La aplicación para Mac no está firmada ni notarizada por Apple, por lo que macOS puede bloquear la primera apertura.
+
 ## v4.0.5 (2027-01-01)
 - Se corrigió que el Jardín se detuviera con un error de reconocimiento al leer un pequeño texto decorativo debajo de los puntos semanales en la guía (#2008).
 - El combate automático ya no falla cuando el personaje actual no se reconoce por un momento (#2016).
